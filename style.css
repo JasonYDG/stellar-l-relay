@@ -29,7 +29,8 @@ section { margin: 12px 0; padding: 18px; background: #fffdf8; border: 1px solid 
 input, select { min-height: 32px; max-width: 100%; font: inherit; }
 #manual-rate { width: 130px; }
 .clock-help { color: #525f54; font-size: 13px; margin-top: 6px; }
-#clock-observation:empty { display: none; }
+#clock-observation { color: #525f54; font-size: 13px; font-variant-numeric: tabular-nums; }
+#clock-progress { width: min(100%, 460px); margin-top: 5px; }
 .gallery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .gallery-item { display: grid; gap: 5px; padding: 4px 4px 5px; min-width: 0; background: #fffdf8; }
 .gallery-item img { display: block; width: 100%; height: auto; border-radius: 3px; background: white; }

@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stellar-L 无线控制台</title>
-  <link rel="stylesheet" href="style.css?v=19">
-  <script src="app.js?v=19" defer></script>
+  <link rel="stylesheet" href="style.css?v=20">
+  <script src="app.js?v=20" defer></script>
 </head>
 <body>
   <main>
@@ -78,7 +78,10 @@
         <button id="sync-clock" disabled>校时并开始观测</button>
         <button id="read-clock" disabled>检测时间偏差</button>
       </div>
-      <p id="clock-observation"></p>
+      <div id="clock-progress-panel" hidden>
+        <p id="clock-observation"></p>
+        <progress id="clock-progress" aria-label="校准进度" aria-describedby="clock-observation"></progress>
+      </div>
       <form id="manual-rate-form" class="image-options" novalidate>
         <label>手动补偿
           <input id="manual-rate" type="number" step="any" placeholder="例如 12.5" aria-describedby="manual-rate-help" disabled>
