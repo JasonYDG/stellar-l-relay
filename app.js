@@ -7,6 +7,7 @@ const EPOCH = Date.UTC(2000, 0, 1);
 const PAGES = ["时钟月历", "月历", "图片日历", "自定义图片", "自定义页面", "自定义页面", "自定义图片日历", "纯时钟", "", "API 数据"];
 const IMAGE_START = 5, IMAGE_DATA = 6, IMAGE_END = 7, IMAGE_ABORT = 8;
 const CLOCK_CONFIG = 9, RATE_FLAG = 65536, RATE_NOMINAL = 31250, RATE_LIMIT = 1024;
+const DISCOVER = 10, ADDRESSED = 0x20;
 const OBSERVE_MS = 60 * 60 * 1000;
 const imageCommand = op => op >= IMAGE_START && op <= IMAGE_ABORT;
 const GALLERY = [
@@ -50,6 +51,8 @@ let relayReady = false;
 let bridgeRevision = 0;
 let bridgeBusy = false;
 let targetState = "missing";
+const targets = new Map();
+let activeTarget = 0;
 let uploading = false;
 let clockBusy = false;
 let clockInfo, observation;
@@ -66,7 +69,8 @@ function status(selector, message, error = false) {
 function show(message, error = false, selector = "#message") {
     status(selector, message, error);
     const line = document.createElement("li");
-    line.textContent = new Date().toLocaleTimeString() + "  " + message;
+    const target = activeTarget && selector !== "#bridge-status" ? screenName(activeTarget) + " · " : "";
+    line.textContent = new Date().toLocaleTimeString() + "  " + target + message;
     line.classList.toggle("error", error);
     $("#log").prepend(line);
     if ($("#log").children.length > 30) $("#log").lastElementChild.remove();
@@ -81,9 +85,15 @@ function buttons() {
     $("#check-bridge").disabled = !characteristic || bridgeBusy || !!pending || uploading || clockBusy;
     const ready = relayReady && !bridgeBusy && !pending && !uploading && !clockBusy;
     $("#scan-target").disabled = !ready;
+    $("#scan-target").textContent = relayReady && bridgeRevision < 6 ? "搜索单台旧版屏幕" : "搜索 2.9 寸屏幕";
     $("#target-result").hidden = targetState === "missing";
-    $("#use-target").hidden = targetState === "selected";
-    $("#use-target").disabled = !ready || targetState !== "found";
+    const picker = $("#target-picker");
+    const canSwitch = targets.size && Number(picker.value) !== activeTarget;
+    $("#target-choice").hidden = !targets.size;
+    picker.disabled = !ready;
+    $("#use-target").hidden = targetState === "selected" && !canSwitch;
+    $("#use-target").disabled = !ready || (targetState !== "found" && !canSwitch);
+    $("#use-target").textContent = targetState === "selected" ? "切换至此屏" : "选用此屏";
     const selected = targetState === "selected";
     const remaining = observation ? Math.max(0, Math.ceil((observation.nextAt - Date.now()) / 1000)) : 0;
     $("#read-clock").disabled = !ready || !selected || remaining > 0;
@@ -103,7 +113,8 @@ function buttons() {
     const r2 = bridgeRevision === 2;
     $("#target-help").hidden = selected && !r2;
     $("#target-help").textContent = r2 ? "这台 4.2 寸转发屏是 R2。纯时钟需要 R3 或更新的转发固件。" :
-        (relayReady ? "搜索并选用 2.9 寸屏后即可控制。" : "先连接 4.2 寸转发屏。");
+        (bridgeRevision >= 6 ? "搜索完成后，按编号选择要控制的屏幕。" :
+            relayReady ? "当前转发固件仅支持单屏。操作前请让其他旧版 2.9 寸屏断电。" : "先连接 4.2 寸转发屏。");
     $("#image-help").hidden = imageReady;
     $("#image-help").textContent = r2 ? "这台 4.2 寸转发屏是 R2。传图需要 R3 或更新的转发固件。" :
         "连接 R3 或更新的转发屏并选用 2.9 寸屏后即可上传。";
@@ -118,8 +129,16 @@ function buttons() {
 
 function clearTarget() {
     targetState = "missing";
+    activeTarget = 0;
+    targets.clear();
+    $("#target-picker").replaceChildren();
+    $("#target-label").textContent = "Stellar-L 2.9 寸";
     $("#page").textContent = "—";
     $("#clock").textContent = "—";
+    clearClockDetails();
+}
+
+function clearClockDetails() {
     $("#clock-offset").textContent = "—";
     $("#refresh-current").textContent = "—";
     $("#rate-current").textContent = "—";
@@ -142,7 +161,8 @@ function replyTimedOut() {
     const job = pending;
     if (!job) return;
     const canConfirm = !job.statusOnly && targetState === "selected" && (job.op === 1 || job.op === 2);
-    complete(job.confirm ? "读回目标状态超时，仍无法确认操作结果。" :
+    complete(job.op === DISCOVER && targets.size ? `已找到 ${targets.size} 台，搜索未确认结束。` :
+        job.confirm ? "读回目标状态超时，仍无法确认操作结果。" :
         job.op === 0 && !job.statusOnly ? "搜索超时，未收到 2.9 寸回执。" :
         "未收到 2.9 寸的完成回执，结果待确认。", true);
     if (canConfirm) send(0, 0, "正在读回目标状态…", { confirm: job });
@@ -159,16 +179,33 @@ function confirmStatus(job, page, seconds) {
     }
 }
 
+function screenName(id) {
+    return `Stellar-L ${String(id).padStart(2, "0")}`;
+}
+
+function apiDevice() {
+    return activeTarget ? `stellar-l-${String(activeTarget).padStart(2, "0")}` : "stellar-l";
+}
+
+function showTargetStatus(page, seconds) {
+    $("#page").textContent = PAGES[page] ?? "其它页面 " + page;
+    $("#clock").textContent = new Date(EPOCH + seconds * 1000).toISOString().slice(0, 19).replace("T", " ");
+}
+
 function notified(event) {
     const raw = event.target.value;
     if (event.target !== characteristic || !pending || raw.byteLength !== 16) return;
     const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
     if (bytes[0] !== 0x72 || bytes[1] !== 1 || raw.getUint16(14, true) !== checksum(bytes) ||
-        raw.getUint32(3, true) !== pending.token || (bytes[2] & 0x3f) !== pending.op) return;
+        raw.getUint32(3, true) !== pending.token || (bytes[2] & 0x3f) !== pending.wireOp) return;
     if (bytes[2] & 0x40 && bytes[13] === 0x42) {
         if (bytes[11] === 0 && !pending.statusOnly && pending.op < IMAGE_START) show(pending.op === 0 ? "4.2 寸正在搜索，等待目标屏回执。" : "OM6626 已接收，等待 2.9 寸屏回执。");
         else if (bytes[11] === 4) complete("4.2 寸正在刷新或转发。等它空闲后再试。", true);
         else if (bytes[11] === 5) replyTimedOut();
+        else if (bytes[11] === 6 && pending.op === DISCOVER) {
+            complete(targets.size ? `已找到 ${targets.size} 台，选择编号后可单独控制。` :
+                "未搜到编号屏。多屏需要每台 2.9 寸使用不同编号的 R7 固件。", !targets.size);
+        }
         return;
     }
     if (!(bytes[2] & 0x80) || bytes[13] !== 0x29) return;
@@ -178,6 +215,18 @@ function notified(event) {
     }
     const seconds = raw.getUint32(7, true);
     const page = bytes[12] & 0xf;
+    if (pending.op === DISCOVER) {
+        const id = bytes[12] >>> 4;
+        if (bytes[11] !== 1 || id < 1 || id > 8 || targets.has(id)) return;
+        targets.set(id, {page, seconds});
+        const picker = $("#target-picker");
+        const following = Array.from(picker.options).find(option => Number(option.value) > id);
+        picker.add(new Option(screenName(id), id), following || null);
+        targetState = "found";
+        status("#message", `已发现 ${targets.size} 台，仍在搜索…`);
+        buttons();
+        return;
+    }
     if (pending.op === CLOCK_CONFIG) {
         if (bytes[11] === 1) pending.onReply?.({
             period: seconds >>> 16 & 0x7fff, minutes: seconds & 0x7fff,
@@ -186,8 +235,7 @@ function notified(event) {
         complete(bytes[11] === 1 ? "" : "屏幕未接受时钟设置。", bytes[11] !== 1);
         return;
     }
-    $("#page").textContent = PAGES[page] ?? "其它页面 " + page;
-    $("#clock").textContent = new Date(EPOCH + seconds * 1000).toISOString().slice(0, 19).replace("T", " ");
+    showTargetStatus(page, seconds);
     if (bytes[11] === 1 && pending.statusOnly) {
         pending.onReply?.({seconds, phase: bytes[12] >>> 4,
             rtt: performance.now() - pending.sentMono, started: pending.sentAt, mono: pending.sentMono});
@@ -213,7 +261,7 @@ async function checkBridge(control) {
         throw new Error("4.2 寸返回了未知型号。");
     }
     bridgeRevision = config.getUint8(13);
-    relayReady = bridgeRevision >= 2 && bridgeRevision <= 5;
+    relayReady = bridgeRevision >= 2 && bridgeRevision <= 6;
     if (!relayReady) clearTarget();
     if (targetState === "missing") {
         status("#message", relayReady ? "可通过 4.2 寸搜索目标屏。" : "4.2 寸需更新到 R2 才能搜索目标屏。");
@@ -292,7 +340,7 @@ $("#disconnect").addEventListener("click", async () => {
     status("#bridge-status", "正在释放 4.2 寸蓝牙连接…");
     let disconnectListener, timeout;
     try {
-        if (bridgeRevision === 5) {
+        if (bridgeRevision >= 5) {
             await new Promise(resolve => {
                 disconnectListener = resolve;
                 selected.addEventListener("gattserverdisconnected", disconnectListener, {once: true});
@@ -328,14 +376,18 @@ $("#check-bridge").addEventListener("click", async () => {
 
 function send(op, argument, message, {token, pixels, confirm, statusOnly, onReply} = {}) {
     if (!characteristic || !relayReady || bridgeBusy || pending) return Promise.resolve(false);
+    const addressed = bridgeRevision >= 6;
+    if (addressed && op !== DISCOVER && !activeTarget) return Promise.resolve(false);
     if (op === 0 && !confirm && !statusOnly) clearTarget();
     token ??= crypto.getRandomValues(new Uint32Array(1))[0] || 1;
+    if (addressed) token = ((token & 0x0fffffff) + activeTarget * 0x10000000) || 1;
+    const wireOp = addressed ? op | ADDRESSED : op;
     return new Promise(resolve => {
         const timer = setTimeout(replyTimedOut, op === IMAGE_DATA ? 7000 : 60000);
-        pending = {op, token, timer, resolve, argument, sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply};
+        pending = {op, wireOp, token, timer, resolve, argument, sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply};
         buttons();
         if (message) show(message, false, imageCommand(op) ? "#upload-status" : "#message");
-        const packet = requestPacket(op, token, argument, pixels);
+        const packet = requestPacket(wireOp, token, argument, pixels);
         const control = characteristic;
         Promise.resolve().then(() => control.writeValueWithResponse ? control.writeValueWithResponse(packet) : control.writeValue(packet)).catch(error => {
             if (pending?.token === token) complete(error.message, true);
@@ -343,11 +395,24 @@ function send(op, argument, message, {token, pixels, confirm, statusOnly, onRepl
     });
 }
 
-$("#scan-target").addEventListener("click", () => send(0, 0, "正在通过 2.4 GHz 搜索 2.9 寸…"));
+$("#scan-target").addEventListener("click", () => {
+    if (bridgeRevision >= 6) {
+        clearTarget();
+        send(DISCOVER, 0, "正在搜索 2.9 寸屏幕，约需 32 秒…");
+    } else {
+        send(0, 0, "正在通过 2.4 GHz 搜索 2.9 寸…");
+    }
+});
+$("#target-picker").addEventListener("change", buttons);
 $("#use-target").addEventListener("click", () => {
-    if (targetState !== "found" || !relayReady || pending) return;
+    if ($("#use-target").disabled || !relayReady || pending) return;
+    activeTarget = Number($("#target-picker").value);
+    const selected = targets.get(activeTarget);
+    if (selected) showTargetStatus(selected.page, selected.seconds);
+    $("#target-label").textContent = activeTarget ? `正在控制 ${screenName(activeTarget)}` : "Stellar-L 2.9 寸";
+    clearClockDetails();
     targetState = "selected";
-    show("已选用 Stellar-L 2.9 寸，可校时或切换页面。");
+    show(activeTarget ? `已选用 ${screenName(activeTarget)}。` : "已选用 Stellar-L 2.9 寸，可校时或切换页面。");
     buttons();
     if (bridgeRevision >= 5) runClock(null, initializeClock);
 });
@@ -408,7 +473,8 @@ async function clockConfig(argument = 0) {
 }
 
 function profileKey() {
-    return `stellar-clock-profile:${device.id || device.name}`;
+    const bridge = device.id || device.name;
+    return activeTarget ? `stellar-clock-profile:${bridge}:${activeTarget}` : `stellar-clock-profile:${bridge}`;
 }
 
 function loadProfile() {
@@ -758,11 +824,11 @@ function dataCard({title, lines}) {
 
 async function startLocalApi() {
     if (!["127.0.0.1", "localhost"].includes(location.hostname)) return;
-    let key;
+    let key, targeting;
     try {
         const reply = await fetch("/api/local", {cache: "no-store"});
         if (!reply.ok) return;
-        key = (await reply.json()).key;
+        ({key, targeting} = await reply.json());
         if (!/^[a-f0-9]{48}$/.test(key)) return;
     } catch { return; }
     const client = crypto.randomUUID();
@@ -775,28 +841,35 @@ async function startLocalApi() {
     const copy = $("#copy-api");
     copy.hidden = false;
     copy.addEventListener("click", async () => {
-        const body = JSON.stringify({device: "stellar-l", title: "Weather", lines: ["25 C", "Humidity 48%"]});
+        const body = JSON.stringify({device: apiDevice(), title: "Weather", lines: ["25 C", "Humidity 48%"]});
         await navigator.clipboard.writeText(`Invoke-RestMethod -Method Post -Uri '${location.origin}/api/push' -Headers @{Authorization='Bearer ${key}'} -ContentType 'application/json' -Body '${body}'`);
         status("#api-status", "已复制示例。请保持控制台连接目标屏。");
     });
     let claiming = false;
-    let lastAvailable;
+    let lastApiStatus;
     setInterval(async () => {
-        const available = !!characteristic && bridgeRevision >= 5 && targetState === "selected";
-        if (available !== lastAvailable) {
-            status("#api-status", available ? "可以接收本机 API 推送。" : "选用新版 2.9 寸目标屏后即可接收推送。");
-            lastAvailable = available;
+        const supportsTarget = bridgeRevision < 6 || targeting === true;
+        const available = !!characteristic && bridgeRevision >= 5 && targetState === "selected" && supportsTarget;
+        const apiStatus = available ? "可以接收本机 API 推送。" :
+            supportsTarget ? "选用新版 2.9 寸目标屏后即可接收推送。" : "本机 API 服务需更新后才能按编号推送。";
+        if (apiStatus !== lastApiStatus) {
+            status("#api-status", apiStatus);
+            copy.disabled = !supportsTarget;
+            lastApiStatus = apiStatus;
         }
         if (!available || claiming || pending || uploading || clockBusy || bridgeBusy) return;
         claiming = true;
         try {
-            const {job} = await post("/api/claim", {});
+            const target = apiDevice();
+            const {job} = await post("/api/claim", {device: target});
             if (!job) return;
             let ok = false;
             try {
-                const card = dataCard(job);
-                status("#api-status", card.layout === 9 ? "正在推送数据…" : "正在以黑白图像推送数据…");
-                ok = await upload(card);
+                if ((job.device ?? "stellar-l") === target && target === apiDevice()) {
+                    const card = dataCard(job);
+                    status("#api-status", card.layout === 9 ? "正在推送数据…" : "正在以黑白图像推送数据…");
+                    ok = await upload(card);
+                }
             } finally {
                 await post("/api/done", {id: job.id, ok});
                 status("#api-status", ok ? "目标屏已确认显示这条数据。" : "本次推送没有完成。", !ok);

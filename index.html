@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stellar-L 无线控制台</title>
   <link rel="stylesheet" href="style.css?v=12">
-  <script src="app.js?v=15" defer></script>
+  <script src="app.js?v=16" defer></script>
 </head>
 <body>
   <main>
@@ -24,11 +24,14 @@
     </section>
     <section>
       <h2>2.9 寸目标屏</h2>
-      <button id="scan-target" class="primary" disabled>通过 2.4 GHz 搜索 2.9 寸</button>
+      <button id="scan-target" class="primary" disabled>搜索 2.9 寸屏幕</button>
       <p id="message" role="status">连接 4.2 寸后即可搜索。</p>
       <div id="target-result" class="target-result" hidden>
         <div>
-          <strong>Stellar-L 2.9 寸</strong>
+          <strong id="target-label">Stellar-L 2.9 寸</strong>
+          <label id="target-choice" class="target-controls" hidden>设备
+            <select id="target-picker" aria-label="选择 2.9 寸屏幕"></select>
+          </label>
           <dl><div><dt>当前页面</dt><dd id="page">—</dd></div><div><dt>读回时间</dt><dd id="clock">—</dd></div></dl>
         </div>
         <button id="use-target" class="primary" disabled>选用此屏</button>
