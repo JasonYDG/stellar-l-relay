@@ -7,7 +7,7 @@ const EPOCH = Date.UTC(2000, 0, 1);
 const PAGES = ["时钟月历", "月历", "图片日历", "自定义图片", "自定义页面", "自定义页面", "自定义图片日历", "纯时钟", "", "API 数据"];
 const IMAGE_START = 5, IMAGE_DATA = 6, IMAGE_END = 7, IMAGE_ABORT = 8;
 const CLOCK_CONFIG = 9, RATE_FLAG = 65536, RATE_NOMINAL = 31250, RATE_LIMIT = 1024;
-const DISCOVER = 10, ADDRESSED = 0x20;
+const DISCOVER = 10, FLEET = 0x10, ADDRESSED = 0x20;
 const OBSERVE_MS = 60 * 60 * 1000;
 const imageCommand = op => op >= IMAGE_START && op <= IMAGE_ABORT;
 const GALLERY = [
@@ -21,8 +21,7 @@ const GALLERY = [
     {id: "mountain-train", title: "山间列车"},
 ];
 
-function checksum(bytes, count = 14) {
-    let crc = 0xffff;
+function checksum(bytes, count = 14, crc = 0xffff) {
     for (const byte of bytes.subarray(0, count)) {
         crc ^= byte << 8;
         for (let i = 0; i < 8; i++) crc = ((crc << 1) ^ (crc & 0x8000 ? 0x1021 : 0)) & 0xffff;
@@ -30,8 +29,12 @@ function checksum(bytes, count = 14) {
     return crc;
 }
 
-function requestPacket(op, token, argument, pixels) {
-    const bytes = new Uint8Array(16);
+function frameChecksum(bytes) {
+    return checksum(bytes, bytes.length - 2);
+}
+
+function requestPacket(op, token, argument, pixels, target) {
+    const bytes = new Uint8Array(op & FLEET ? 20 : 16);
     const view = new DataView(bytes.buffer);
     bytes.set([0x72, 1, op]);
     view.setUint32(3, token, true);
@@ -41,7 +44,8 @@ function requestPacket(op, token, argument, pixels) {
     } else {
         view.setUint32(7, argument, true);
     }
-    view.setUint16(14, checksum(bytes), true);
+    if (bytes.length === 20) view.setUint32(14, target, true);
+    view.setUint16(bytes.length - 2, frameChecksum(bytes), true);
     return bytes;
 }
 
@@ -71,10 +75,10 @@ function status(selector, message, error = false) {
     $(selector).classList.toggle("error", error);
 }
 
-function show(message, error = false, selector = "#message") {
+function show(message, error = false, selector = "#message", targetId = activeTarget) {
     status(selector, message, error);
     const line = document.createElement("li");
-    const target = activeTarget && selector !== "#bridge-status" ? screenName(activeTarget) + " · " : "";
+    const target = targetId && selector !== "#bridge-status" ? screenName(targetId) + " · " : "";
     line.textContent = new Date().toLocaleTimeString() + "  " + target + message;
     line.classList.toggle("error", error);
     $("#log").prepend(line);
@@ -152,7 +156,7 @@ function restoreTargets(bridge) {
         try {
             const records = JSON.parse(localStorage.getItem("stellar-screens:" + bridge));
             for (const entry of Array.isArray(records) ? records : []) {
-                if (entry && Number.isInteger(entry.id) && entry.id >= 1 && entry.id <= 8 &&
+                if (entry && validTarget(entry.id) &&
                     Number.isInteger(entry.page) && entry.page >= 0 && entry.page <= 15 && Number.isFinite(entry.seenAt)) {
                     targets.set(entry.id, {page: entry.page, seenAt: entry.seenAt});
                 }
@@ -173,12 +177,20 @@ function saveTargets() {
 
 function renderTargets() {
     const fleet = $("#target-fleet");
+    const filter = $("#filter-targets");
+    filter.hidden = !targets.size;
+    const query = filter.value.trim().toLowerCase();
     const cards = document.createDocumentFragment();
     for (const [id, record] of [...targets].sort(([a], [b]) => a - b)) {
+        const label = screenName(id);
+        if (query && !label.toLowerCase().includes(query) && (!fleetDirectory() || !identityHex(id).includes(query)))
+            continue;
         const card = $("#target-card").content.firstElementChild.cloneNode(true);
         const selected = activeTarget === id;
         card.classList.toggle("selected", selected);
-        card.querySelector(".screen-name").textContent = screenName(id);
+        const name = card.querySelector(".screen-name");
+        name.textContent = label;
+        if (fleetDirectory()) name.title = identityHex(id).toUpperCase();
         card.querySelector(".screen-presence").textContent =
             selected ? targetState === "checking" ? "正在核对" : "正在控制" :
             foundTargets.has(id) ? "已应答" : scanFinished ? "本次未发现" : "已保存";
@@ -194,9 +206,15 @@ function renderTargets() {
         cards.append(card);
     }
     fleet.replaceChildren(cards);
-    fleet.hidden = !targets.size;
+    fleet.hidden = !fleet.childElementCount;
+    $("#target-empty").hidden = !targets.size || !fleet.hidden;
     $("#target-count").textContent = `${targets.size} 台`;
 }
+
+$("#filter-targets").addEventListener("input", () => {
+    renderTargets();
+    buttons();
+});
 
 function rememberTarget(id, page) {
     foundTargets.add(id);
@@ -222,7 +240,7 @@ function complete(message, error = false) {
     if (job) clearTimeout(job.timer);
     pending = null;
     if (message) show(message, error, imageCommand(job?.op) ? "#upload-status" :
-        job?.statusOnly || job?.op === CLOCK_CONFIG ? "#clock-status" : "#message");
+        job?.statusOnly || job?.op === CLOCK_CONFIG ? "#clock-status" : "#message", job?.target);
     buttons();
     job?.resolve(!error);
 }
@@ -252,8 +270,23 @@ function confirmStatus(job, page, seconds) {
     }
 }
 
+function fleetDirectory() {
+    return directoryBridge.endsWith(":fleet");
+}
+
+function validTarget(id) {
+    return Number.isInteger(id) && id > 0 && id <= (fleetDirectory() ? 0xffffffff : 8);
+}
+
+function identityHex(id) {
+    return id.toString(16).padStart(8, "0");
+}
+
 function screenName(id) {
-    return `Stellar-L ${String(id).padStart(2, "0")}`;
+    if (!fleetDirectory()) return `Stellar-L ${String(id).padStart(2, "0")}`;
+    const suffix = id & 0xffffff;
+    const collision = [...targets.keys()].some(other => other !== id && (other & 0xffffff) === suffix);
+    return "Stellar-L-" + identityHex(id).slice(collision ? 0 : 2).toUpperCase();
 }
 
 function finishSearch(timedOut = false) {
@@ -264,8 +297,8 @@ function finishSearch(timedOut = false) {
     complete(result + (timedOut ? "搜索结束回执超时。" : ""), timedOut || !foundTargets.size);
 }
 
-function apiDevice() {
-    return activeTarget ? `stellar-l-${String(activeTarget).padStart(2, "0")}` : "stellar-l";
+function apiDevice(id = activeTarget) {
+    return id ? `stellar-l-${fleetDirectory() ? identityHex(id) : String(id).padStart(2, "0")}` : "stellar-l";
 }
 
 function showTargetStatus(page, seconds) {
@@ -275,10 +308,12 @@ function showTargetStatus(page, seconds) {
 
 function notified(event) {
     const raw = event.target.value;
-    if (event.target !== characteristic || !pending || raw.byteLength !== 16) return;
+    if (event.target !== characteristic || !pending || raw.byteLength !== pending.length) return;
     const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-    if (bytes[0] !== 0x72 || bytes[1] !== 1 || raw.getUint16(14, true) !== checksum(bytes) ||
+    if (bytes[0] !== 0x72 || bytes[1] !== 1 || raw.getUint16(bytes.length - 2, true) !== frameChecksum(bytes) ||
         raw.getUint32(3, true) !== pending.token || (bytes[2] & 0x3f) !== pending.wireOp) return;
+    const id = raw.byteLength === 20 ? raw.getUint32(14, true) : 0;
+    if (raw.byteLength === 20 && pending.op !== DISCOVER && id !== pending.target) return;
     if (bytes[2] & 0x40 && bytes[13] === 0x42) {
         if (bytes[11] === 0 && !pending.statusOnly && pending.op < IMAGE_START) show(pending.op === 0 ? "4.2 寸正在搜索，等待目标屏回执。" : "OM6626 已接收，等待 2.9 寸屏回执。");
         else if (bytes[11] === 4) complete("4.2 寸正在刷新或转发。等它空闲后再试。", true);
@@ -294,9 +329,9 @@ function notified(event) {
     const seconds = raw.getUint32(7, true);
     const page = bytes[12] & 0xf;
     if (pending.op === DISCOVER) {
-        const id = bytes[12] >>> 4;
-        if (bytes[11] !== 1 || id < 1 || id > 8 || foundTargets.has(id)) return;
-        rememberTarget(id, page);
+        const discovered = raw.byteLength === 20 ? id : bytes[12] >>> 4;
+        if (bytes[11] !== 1 || !validTarget(discovered) || foundTargets.has(discovered)) return;
+        rememberTarget(discovered, page);
         status("#message", `本次已发现 ${foundTargets.size} 台，仍在搜索…`);
         buttons();
         return;
@@ -309,8 +344,8 @@ function notified(event) {
         complete(bytes[11] === 1 ? "" : "屏幕未接受时钟设置。", bytes[11] !== 1);
         return;
     }
-    showTargetStatus(page, seconds);
-    if (bytes[11] === 1 && activeTarget) rememberTarget(activeTarget, page);
+    if (pending.target === activeTarget) showTargetStatus(page, seconds);
+    if (bytes[11] === 1 && pending.target) rememberTarget(pending.target, page);
     if (bytes[11] === 1 && pending.statusOnly) {
         pending.onReply?.({seconds, phase: bytes[12] >>> 4,
             rtt: performance.now() - pending.sentMono, started: pending.sentAt, mono: pending.sentMono});
@@ -324,7 +359,7 @@ function notified(event) {
         }
         targetState = "found";
         complete("已收到一条无编号应答。确认只有目标旧屏上电后，可选用此屏。");
-    } else if (bytes[11] === 1) complete("2.9 寸屏已确认 · " + $("#page").textContent);
+    } else if (bytes[11] === 1) complete("2.9 寸屏已确认 · " + (PAGES[page] || "其它页面"));
     else if (bytes[11] === 2) complete("2.9 寸已收到命令，面板刷新超时。", true);
     else complete("2.9 寸拒绝命令，状态 " + bytes[11] + "。", true);
 }
@@ -337,7 +372,7 @@ async function checkBridge(control) {
     }
     const wasAddressed = bridgeRevision >= 6;
     bridgeRevision = config.getUint8(13);
-    relayReady = bridgeRevision >= 2 && bridgeRevision <= 6;
+    relayReady = bridgeRevision >= 2 && bridgeRevision <= 7;
     if (!relayReady || wasAddressed !== (bridgeRevision >= 6)) {
         clearTarget();
         foundTargets.clear();
@@ -345,7 +380,8 @@ async function checkBridge(control) {
         renderTargets();
     }
     if (relayReady) {
-        const bridge = device.id || device.name;
+        const relay = device.id || device.name;
+        const bridge = relay && bridgeRevision === 7 ? relay + ":fleet" : relay;
         if (bridge && bridge !== directoryBridge) {
             clearTarget();
             restoreTargets(bridge);
@@ -469,20 +505,23 @@ $("#check-bridge").addEventListener("click", async () => {
     }
 });
 
-function send(op, argument, message, {token, pixels, confirm, statusOnly, onReply} = {}) {
+function send(op, argument, message, {token, pixels, confirm, statusOnly, onReply, target = activeTarget} = {}) {
     if (!characteristic || !relayReady || bridgeBusy || pending) return Promise.resolve(false);
-    const addressed = bridgeRevision >= 6;
-    if (addressed && op !== DISCOVER && !activeTarget) return Promise.resolve(false);
+    const fleet = bridgeRevision === 7;
+    const addressed = bridgeRevision === 6;
+    if (op === DISCOVER) target = 0;
+    if ((addressed || fleet) && op !== DISCOVER && !validTarget(target)) return Promise.resolve(false);
     if (op === 0 && !confirm && !statusOnly) clearTarget();
     token ??= crypto.getRandomValues(new Uint32Array(1))[0] || 1;
-    if (addressed) token = ((token & 0x0fffffff) + (op === DISCOVER ? 0 : activeTarget) * 0x10000000) || 1;
-    const wireOp = addressed ? op | ADDRESSED : op;
+    if (addressed) token = ((token & 0x0fffffff) + target * 0x10000000) || 1;
+    const wireOp = op | (fleet ? FLEET : addressed ? ADDRESSED : 0);
+    const packet = requestPacket(wireOp, token, argument, pixels, target);
     return new Promise(resolve => {
-        const timer = setTimeout(replyTimedOut, op === IMAGE_DATA ? 7000 : 60000);
-        pending = {op, wireOp, token, timer, resolve, argument, sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply};
+        const timer = setTimeout(replyTimedOut, op === IMAGE_DATA ? 7000 : fleet && op === DISCOVER ? 74000 : 60000);
+        pending = {op, wireOp, token, timer, resolve, argument, target, length: packet.length,
+            sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply};
         buttons();
-        if (message) show(message, false, imageCommand(op) ? "#upload-status" : "#message");
-        const packet = requestPacket(wireOp, token, argument, pixels);
+        if (message) show(message, false, imageCommand(op) ? "#upload-status" : "#message", target);
         const control = characteristic;
         Promise.resolve().then(() => control.writeValueWithResponse ? control.writeValueWithResponse(packet) : control.writeValue(packet)).catch(error => {
             if (pending?.token === token) complete(error.message, true);
@@ -495,7 +534,7 @@ $("#scan-target").addEventListener("click", () => {
         foundTargets.clear();
         scanFinished = false;
         renderTargets();
-        send(DISCOVER, 0, "正在搜索附近屏幕，约需 32 秒…");
+        send(DISCOVER, 0, bridgeRevision === 7 ? "正在搜索附近屏幕，设备会陆续出现…" : "正在搜索附近屏幕，约需 32 秒…");
     } else {
         send(0, 0, "正在通过 2.4 GHz 搜索 2.9 寸…");
     }
@@ -878,9 +917,10 @@ $("#image-layout").addEventListener("change", () => {
     updateGallery();
     prepareImage();
 });
-async function upload({layout, pixels}) {
+async function upload({layout, pixels}, target = activeTarget) {
     if (uploading || clockBusy || pending || bridgeBusy || !characteristic ||
-        targetState !== "selected" || bridgeRevision < (layout === 9 ? 5 : 3)) return false;
+        (bridgeRevision >= 6 ? !targets.has(target) : targetState !== "selected") ||
+        bridgeRevision < (layout === 9 ? 5 : 3)) return false;
     const control = characteristic;
     const prefix = ((crypto.getRandomValues(new Uint32Array(1))[0] & 0xfffff) || 1) * 4096;
     const progress = $("#upload-progress");
@@ -894,7 +934,7 @@ async function upload({layout, pixels}) {
     buttons();
     let started = false;
     try {
-        started = await send(IMAGE_START, layout, "等待目标屏准备接收图片…", {token: prefix + 4095});
+        started = await send(IMAGE_START, layout, "等待目标屏准备接收图片…", {token: prefix + 4095, target});
         if (!started) {
             throw new Error("2.9 寸未能开始接收图片。");
         }
@@ -902,7 +942,7 @@ async function upload({layout, pixels}) {
         const transferStart = performance.now();
         for (let index = 0; index < progress.max; index++) {
             const chunk = pixels.subarray(index * 8, (index + 1) * 8);
-            if (characteristic !== control || !await send(IMAGE_DATA, 0, "", {token: prefix + index, pixels: chunk})) {
+            if (characteristic !== control || !await send(IMAGE_DATA, 0, "", {token: prefix + index, pixels: chunk, target})) {
                 throw new Error("图片传输中断，请重新上传。");
             }
             progress.value = index + 1;
@@ -912,7 +952,7 @@ async function upload({layout, pixels}) {
             const rate = Math.round(acknowledged / elapsedSeconds);
             metrics.textContent = `${percent}% · ${acknowledged} / ${pixels.length} B · ${rate} B/s`;
         }
-        if (!await send(IMAGE_END, checksum(pixels, pixels.length), "图片已传完，等待实屏刷新…", {token: prefix + 4094})) {
+        if (!await send(IMAGE_END, checksum(pixels, pixels.length), "图片已传完，等待实屏刷新…", {token: prefix + 4094, target})) {
             throw new Error("图片刷新没有完成。");
         }
         status("#upload-status", "2.9 寸已确认图片刷新完成。");
@@ -920,7 +960,7 @@ async function upload({layout, pixels}) {
     } catch (error) {
         status("#upload-status", error.message, true);
         if (started && characteristic === control) {
-            await send(IMAGE_ABORT, 0, "", {token: prefix + 4093});
+            await send(IMAGE_ABORT, 0, "", {token: prefix + 4093, target});
             status("#upload-status", error.message, true);
         }
         return false;
@@ -960,11 +1000,11 @@ function dataCard({title, lines}) {
 
 async function startLocalApi() {
     if (!["127.0.0.1", "localhost"].includes(location.hostname)) return;
-    let key, targeting;
+    let key, targeting, apiVersion;
     try {
         const reply = await fetch("/api/local", {cache: "no-store"});
         if (!reply.ok) return;
-        ({key, targeting} = await reply.json());
+        ({key, targeting, apiVersion} = await reply.json());
         if (!/^[a-f0-9]{48}$/.test(key)) return;
     } catch { return; }
     const client = crypto.randomUUID();
@@ -981,39 +1021,58 @@ async function startLocalApi() {
         await navigator.clipboard.writeText(`Invoke-RestMethod -Method Post -Uri '${location.origin}/api/push' -Headers @{Authorization='Bearer ${key}'} -ContentType 'application/json' -Body '${body}'`);
         status("#api-status", "已复制示例。请保持控制台连接目标屏。");
     });
-    let claiming = false;
+    let claiming = false, apiJob = false;
     let lastApiStatus;
     setInterval(async () => {
-        const supportsTarget = bridgeRevision < 6 || targeting === true;
-        const available = !!characteristic && bridgeRevision >= 5 && targetState === "selected" && supportsTarget;
-        const apiStatus = available ? "可以接收本机 API 推送。" :
+        const modern = apiVersion >= 2;
+        const supportsTarget = bridgeRevision < 6 || (bridgeRevision === 6 ? targeting === true : modern);
+        const control = characteristic;
+        const routes = new Map();
+        if (control && bridgeRevision >= 5 && supportsTarget) {
+            if (modern && bridgeRevision >= 6) {
+                for (const id of targets.keys()) routes.set(apiDevice(id), id);
+            } else if (targetState === "selected") {
+                routes.set(apiDevice(), activeTarget);
+            }
+        }
+        const apiStatus = routes.size ? `可向 ${routes.size} 台已登记屏幕推送数据。` :
             supportsTarget ? "选用新版 2.9 寸目标屏后即可接收推送。" : "本机 API 服务需更新后才能按编号推送。";
-        if (apiStatus !== lastApiStatus) {
+        if (!apiJob && apiStatus !== lastApiStatus) {
             status("#api-status", apiStatus);
-            copy.disabled = !supportsTarget;
             lastApiStatus = apiStatus;
         }
-        if (!available || claiming || pending || uploading || clockBusy || bridgeBusy) return;
+        copy.disabled = !supportsTarget || (bridgeRevision >= 6 && !activeTarget);
+        const idle = !pending && !uploading && !clockBusy && !bridgeBusy && targetState !== "checking" && !apiJob;
+        if (claiming || !modern && (!routes.size || !idle)) return;
         claiming = true;
+        let job;
         try {
-            const target = apiDevice();
-            const {job} = await post("/api/claim", {device: target});
-            if (!job) return;
-            let ok = false;
-            try {
-                if ((job.device ?? "stellar-l") === target && target === apiDevice()) {
-                    const card = dataCard(job);
-                    status("#api-status", card.layout === 9 ? "正在推送数据…" : "正在以黑白图像推送数据…");
-                    ok = await upload(card);
-                }
-            } finally {
-                await post("/api/done", {id: job.id, ok});
-                status("#api-status", ok ? "目标屏已确认显示这条数据。" : "本次推送没有完成。", !ok);
-            }
+            ({job} = await post("/api/claim", modern ? {devices: [...routes.keys()], take: idle} : {device: apiDevice()}));
         } catch (error) {
             status("#api-status", error.message, true);
         } finally {
             claiming = false;
+        }
+        if (!job) return;
+        apiJob = true;
+        let ok = false;
+        try {
+            const target = routes.get(job.device ?? "stellar-l");
+            if (characteristic === control && target !== undefined &&
+                (target ? targets.has(target) : targetState === "selected" && !activeTarget)) {
+                status("#api-status", `正在向 ${target ? screenName(target) : "Stellar-L"} 推送…`);
+                ok = await upload(dataCard(job), target);
+            }
+        } catch (error) {
+            status("#api-status", error.message, true);
+        } finally {
+            try {
+                await post("/api/done", {id: job.id, ok});
+                status("#api-status", ok ? "目标屏已确认显示这条数据。" : "本次推送没有完成。", !ok);
+            } catch (error) {
+                status("#api-status", error.message, true);
+            }
+            apiJob = false;
         }
     }, 1000);
 }

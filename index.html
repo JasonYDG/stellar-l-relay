@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stellar-L 无线控制台</title>
-  <link rel="stylesheet" href="style.css?v=17">
-  <script src="app.js?v=17" defer></script>
+  <link rel="stylesheet" href="style.css?v=18">
+  <script src="app.js?v=18" defer></script>
 </head>
 <body>
   <main>
@@ -25,10 +25,14 @@
     <section>
       <div class="screen-heading">
         <h2>我的屏幕 <span id="target-count">0 台</span></h2>
-        <button id="scan-target" class="primary" disabled>搜索附近屏幕</button>
+        <div class="actions">
+          <input id="filter-targets" type="search" aria-label="按编号查找已保存屏幕" placeholder="按编号查找" hidden>
+          <button id="scan-target" class="primary" disabled>搜索附近屏幕</button>
+        </div>
       </div>
       <p id="message" role="status">连接 4.2 寸后即可搜索。</p>
       <div id="target-fleet" class="screen-list" aria-label="已保存的 2.9 寸屏幕" hidden></div>
+      <p id="target-empty" hidden>没有匹配的已保存屏幕。</p>
       <template id="target-card">
         <article class="screen-card">
           <h3 class="screen-name"></h3>

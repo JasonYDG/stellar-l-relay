@@ -15,6 +15,7 @@ section { margin: 12px 0; padding: 18px; background: #fffdf8; border: 1px solid 
 .screen-heading h2 { margin: 0; }
 #target-count, .screen-presence { color: #525f54; font-size: 13px; }
 .screen-heading #target-count { margin-left: 4px; font-weight: 500; }
+#filter-targets { width: 130px; padding: 6px 9px; border: 1px solid #b8bdaf; border-radius: 7px; }
 .screen-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 10px; margin-top: 14px; }
 .screen-card { padding: 13px; border: 1px solid #ded8c8; border-radius: 8px; }
 .screen-card.selected { border-color: #334c3e; background: #f4f6f0; }
