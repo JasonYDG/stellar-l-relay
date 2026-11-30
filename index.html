@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stellar-L 无线控制台</title>
-  <link rel="stylesheet" href="style.css?v=18">
-  <script src="app.js?v=18" defer></script>
+  <link rel="stylesheet" href="style.css?v=19">
+  <script src="app.js?v=19" defer></script>
 </head>
 <body>
   <main>
@@ -68,11 +68,27 @@
         <div><dt>走时补偿</dt><dd id="rate-current">—</dd></div>
         <div><dt>观测到的每日偏差</dt><dd id="daily-drift">—</dd></div>
       </dl>
-      <div class="actions target-controls">
-        <button id="read-clock" disabled>检测时间偏差</button>
+      <div class="image-options">
+        <label>校准观测时长
+          <select id="observe-minutes" disabled>
+            <option value="5">5 分钟</option><option value="10">10 分钟</option>
+            <option value="30">30 分钟</option><option value="60" selected>60 分钟</option>
+          </select>
+        </label>
         <button id="sync-clock" disabled>校时并开始观测</button>
+        <button id="read-clock" disabled>检测时间偏差</button>
       </div>
       <p id="clock-observation"></p>
+      <form id="manual-rate-form" class="image-options" novalidate>
+        <label>手动补偿
+          <input id="manual-rate" type="number" step="any" placeholder="例如 12.5" aria-describedby="manual-rate-help" disabled>
+        </label>
+        <label>单位
+          <select id="manual-rate-unit" disabled><option value="day">秒/天</option><option value="ppm">ppm</option></select>
+        </label>
+        <button id="apply-rate" type="submit" disabled>写入补偿并校时</button>
+      </form>
+      <p id="manual-rate-help" class="clock-help">时钟偏快填正数，偏慢填负数。填 0 可恢复默认速率。</p>
       <div class="image-options">
         <label>定时全刷
           <select id="refresh-interval">
@@ -84,7 +100,7 @@
         </label>
         <button id="apply-refresh" disabled>保存全刷间隔</button>
       </div>
-      <p id="clock-status" role="status">选用目标屏后自动校时，观测满 1 小时后首次复测。偏差足够明确时保存走时补偿。</p>
+      <p id="clock-status" role="status">选用目标屏后即可校准。观测越久，估算越精确。</p>
     </section>
     <section id="image-section">
       <h2>传图到 2.9 寸</h2>

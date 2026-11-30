@@ -8,7 +8,9 @@ const PAGES = ["时钟月历", "月历", "图片日历", "自定义图片", "自
 const IMAGE_START = 5, IMAGE_DATA = 6, IMAGE_END = 7, IMAGE_ABORT = 8;
 const CLOCK_CONFIG = 9, RATE_FLAG = 65536, RATE_NOMINAL = 31250, RATE_LIMIT = 1024;
 const DISCOVER = 10, FLEET = 0x10, ADDRESSED = 0x20;
-const OBSERVE_MS = 60 * 60 * 1000;
+const OBSERVE_OPTIONS = [5, 10, 30, 60];
+const DEFAULT_OBSERVE_MINUTES = 60;
+const MINUTE_MS = 60000;
 const imageCommand = op => op >= IMAGE_START && op <= IMAGE_ABORT;
 const GALLERY = [
     {id: "mist-ridge", title: "云岫"},
@@ -65,6 +67,7 @@ let activeTarget = 0;
 let uploading = false;
 let clockBusy = false;
 let clockInfo, observation;
+let observationMinutes = DEFAULT_OBSERVE_MINUTES;
 let retryObservationAt = 0;
 let preparedImage;
 let imagePreparation = 0;
@@ -111,6 +114,11 @@ function buttons() {
     $("#sync-clock").disabled = !ready || !selected;
     $("#sync-clock").textContent = observation ? "重新校时并观测" :
         clockInfo?.supportsStorage ? "校时并开始观测" : "同步电脑时间";
+    const rateReady = ready && selected && clockInfo?.supportsStorage;
+    $("#observe-minutes").disabled = !rateReady;
+    $("#manual-rate").disabled = !rateReady;
+    $("#manual-rate-unit").disabled = !rateReady;
+    $("#apply-rate").disabled = !rateReady;
     $("#clock-observation").textContent = observation ?
         (remaining ? `正在观测 · ${Math.floor(remaining / 60)} 分 ${String(remaining % 60).padStart(2, "0")} 秒后复测` :
             "观测时间已到，可以复测并保存。") : "";
@@ -231,6 +239,9 @@ function clearClockDetails() {
     $("#refresh-current").textContent = "—";
     $("#rate-current").textContent = "—";
     $("#daily-drift").textContent = "—";
+    observationMinutes = DEFAULT_OBSERVE_MINUTES;
+    $("#observe-minutes").value = String(observationMinutes);
+    $("#manual-rate").value = "";
     clockInfo = observation = undefined;
     retryObservationAt = 0;
 }
@@ -663,7 +674,10 @@ function saveProfile(change) {
 }
 
 function displayDailyDrift(seconds) {
-    if (typeof seconds !== "number") return;
+    if (!Number.isFinite(seconds)) {
+        $("#daily-drift").textContent = "—";
+        return;
+    }
     const rounded = Math.round(seconds);
     $("#daily-drift").textContent = rounded ?
         `约${rounded > 0 ? "快" : "慢"} ${Math.abs(rounded)} 秒/天` : "约 0 秒/天";
@@ -685,7 +699,7 @@ async function runClock(button, work) {
         await work();
     } catch (error) {
         status("#clock-status", error.message, true);
-        retryObservationAt = Date.now() + OBSERVE_MS;
+        if (observation) retryObservationAt = Date.now() + observationMinutes * MINUTE_MS;
     } finally {
         clockBusy = false;
         buttons();
@@ -695,8 +709,8 @@ async function runClock(button, work) {
 async function beginObservation() {
     const sample = await syncAndReadBack();
     if (sample.error > 0.5) throw new Error("这次连接延迟过大，请重新开始观测。");
-    saveObservation({...sample, period: clockInfo.period, nextAt: sample.at + OBSERVE_MS});
-    status("#clock-status", "已对齐时间并记录起点。到时会自动复测，也可手动点一次「复测并保存」。");
+    saveObservation({...sample, period: clockInfo.period, nextAt: sample.at + observationMinutes * MINUTE_MS});
+    status("#clock-status", `已对齐时间并记录起点。${observationMinutes} 分钟后自动复测，也可点击「复测并保存」。`);
 }
 
 async function initializeClock(statusChecked = false) {
@@ -709,10 +723,14 @@ async function initializeClock(statusChecked = false) {
         status("#clock-status", "此版本可校时。自动观测和屏上保存需要更新 2.9 寸固件。");
         return;
     }
+    observationMinutes = OBSERVE_OPTIONS.includes(profile.observationMinutes) ?
+        profile.observationMinutes : DEFAULT_OBSERVE_MINUTES;
+    $("#observe-minutes").value = String(observationMinutes);
     const prior = profile.observation;
     if (prior && prior.period === current.period && Date.now() >= prior.at &&
         Date.now() - prior.at <= 604800000) {
-        saveObservation({...prior, nextAt: Math.max(prior.nextAt, prior.at + OBSERVE_MS)});
+        const earliest = prior.at + observationMinutes * MINUTE_MS;
+        saveObservation({...prior, nextAt: Math.max(prior.nextAt || earliest, earliest)});
         status("#clock-status", "已接续上次的观测，期间保留屏幕原来的走时。");
         return;
     }
@@ -749,13 +767,13 @@ async function finishObservation() {
         saveObservation(null);
         throw new Error("观测期间时间发生了跳变。请重新校时并开始观测。");
     }
-    if (elapsed < OBSERVE_MS / 1000) return;
+    if (elapsed < observationMinutes * 60) return;
     const uncertainty = sample.error + baseline.error;
     const perDay = change * 86400 / elapsed;
     displayDailyDrift(perDay);
     if (sample.error > 0.5 || Math.abs(change) <= uncertainty) {
-        saveObservation({...baseline, nextAt: Date.now() + OBSERVE_MS});
-        status("#clock-status", "偏差接近测量误差，已自动延长观测。");
+        saveObservation({...baseline, nextAt: Date.now() + observationMinutes * MINUTE_MS});
+        status("#clock-status", `本次偏差接近测量误差，继续观测 ${observationMinutes} 分钟后再测。`);
         return;
     }
     const info = await clockConfig();
@@ -768,15 +786,57 @@ async function finishObservation() {
         saveObservation(null);
         throw new Error("测得的偏差超出屏幕可调范围。请重新开始观测。");
     }
+    await saveClockRate(period, perDay);
+}
+
+async function saveClockRate(period, days) {
     await clockConfig(RATE_FLAG + period);
     const checked = await clockConfig();
     if (checked.period !== period || !checked.stored)
         throw new Error("屏幕尚未确认保存走时补偿。");
     saveObservation(null);
-    saveProfile({days: perDay});
-    await syncAndReadBack();
+    saveProfile({days});
+    displayDailyDrift(days);
+    try {
+        await syncAndReadBack();
+    } catch (error) {
+        throw new Error(`补偿已写入并读回。${error.message}`);
+    }
     status("#clock-status", "已保存到屏幕并重新校时。屏幕断开网页后继续按此速率走时。");
 }
+
+$("#observe-minutes").addEventListener("change", () => {
+    const select = $("#observe-minutes");
+    const minutes = Number(select.value);
+    if (select.disabled || !OBSERVE_OPTIONS.includes(minutes)) return;
+    const previous = observationMinutes;
+    observationMinutes = minutes;
+    saveProfile({observationMinutes});
+    if (observation) {
+        saveObservation({...observation, nextAt: observation.nextAt + (minutes - previous) * MINUTE_MS});
+    }
+    status("#clock-status", `已保存 ${minutes} 分钟观测时长。`);
+    buttons();
+});
+
+$("#manual-rate-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if ($("#apply-rate").disabled) return;
+    const value = $("#manual-rate").valueAsNumber;
+    if (!Number.isFinite(value)) {
+        status("#clock-status", "请输入手动补偿数值。", true);
+        return;
+    }
+    const perDay = $("#manual-rate-unit").value === "day";
+    const units = perDay ? 86400 : 1000000;
+    const limit = RATE_LIMIT * units / RATE_NOMINAL;
+    if (Math.abs(value) > limit) {
+        status("#clock-status", `超出补偿范围，最大可调 ±${limit} ${perDay ? "秒/天" : "ppm"}。`, true);
+        return;
+    }
+    const period = RATE_NOMINAL + Math.round(value * RATE_NOMINAL / units);
+    runClock("#apply-rate", () => saveClockRate(period, null));
+});
 
 $("#read-clock").addEventListener("click", () => runClock("#read-clock", async () => {
     if (observation) return finishObservation();
