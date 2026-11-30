@@ -11,6 +11,15 @@ section { margin: 12px 0; padding: 18px; background: #fffdf8; border: 1px solid 
 .actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .device-name { font-weight: 650; overflow-wrap: anywhere; }
 #bridge-status, #message, #target-help, #image-help { color: #525f54; }
+.screen-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.screen-heading h2 { margin: 0; }
+#target-count, .screen-presence { color: #525f54; font-size: 13px; }
+.screen-heading #target-count { margin-left: 4px; font-weight: 500; }
+.screen-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 10px; margin-top: 14px; }
+.screen-card { padding: 13px; border: 1px solid #ded8c8; border-radius: 8px; }
+.screen-card.selected { border-color: #334c3e; background: #f4f6f0; }
+.screen-name, .screen-presence { margin: 0; }
+.screen-card dl { gap: 6px 18px; margin: 8px 0 12px; }
 .target-result { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 24px; margin-top: 14px; padding: 14px; border: 1px solid #ded8c8; border-radius: 8px; }
 .target-result dl { margin-top: 6px; }
 .target-controls { margin-top: 14px; }

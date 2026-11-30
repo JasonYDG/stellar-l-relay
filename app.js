@@ -52,6 +52,11 @@ let bridgeRevision = 0;
 let bridgeBusy = false;
 let targetState = "missing";
 const targets = new Map();
+const foundTargets = new Set();
+const LAST_RELAY = "stellar-last-relay";
+let directoryBridge = "";
+let scanFinished = false;
+let storageUnavailable = false;
 let activeTarget = 0;
 let uploading = false;
 let clockBusy = false;
@@ -83,17 +88,18 @@ function buttons() {
     $("#connect").classList.toggle("primary", !!device && !characteristic);
     $("#disconnect").disabled = !characteristic || bridgeBusy;
     $("#check-bridge").disabled = !characteristic || bridgeBusy || !!pending || uploading || clockBusy;
-    const ready = relayReady && !bridgeBusy && !pending && !uploading && !clockBusy;
+    const ready = relayReady && !bridgeBusy && !pending && !uploading && !clockBusy && targetState !== "checking";
     $("#scan-target").disabled = !ready;
-    $("#scan-target").textContent = relayReady && bridgeRevision < 6 ? "搜索单台旧版屏幕" : "搜索 2.9 寸屏幕";
+    $("#scan-target").textContent = relayReady && bridgeRevision < 6 ? "查找旧版屏幕" : "搜索附近屏幕";
     $("#target-result").hidden = targetState === "missing";
-    const picker = $("#target-picker");
-    const canSwitch = targets.size && Number(picker.value) !== activeTarget;
-    $("#target-choice").hidden = !targets.size;
-    picker.disabled = !ready;
-    $("#use-target").hidden = targetState === "selected" && !canSwitch;
-    $("#use-target").disabled = !ready || (targetState !== "found" && !canSwitch);
-    $("#use-target").textContent = targetState === "selected" ? "切换至此屏" : "选用此屏";
+    $("#use-target").hidden = bridgeRevision >= 6 || targetState !== "found";
+    $("#use-target").disabled = !ready || targetState !== "found";
+    for (const button of $("#target-fleet").querySelectorAll("[data-screen-use]")) {
+        button.disabled = !ready || bridgeRevision < 6 || Number(button.dataset.screenUse) === activeTarget;
+    }
+    for (const button of $("#target-fleet").querySelectorAll("[data-screen-remove]")) {
+        button.disabled = !!pending || uploading || clockBusy || targetState === "checking";
+    }
     const selected = targetState === "selected";
     const remaining = observation ? Math.max(0, Math.ceil((observation.nextAt - Date.now()) / 1000)) : 0;
     $("#read-clock").disabled = !ready || !selected || remaining > 0;
@@ -111,10 +117,11 @@ function buttons() {
         button.disabled = !ready || !selected || (button.hasAttribute("data-r3") && !imageReady);
     });
     const r2 = bridgeRevision === 2;
-    $("#target-help").hidden = selected && !r2;
-    $("#target-help").textContent = r2 ? "这台 4.2 寸转发屏是 R2。纯时钟需要 R3 或更新的转发固件。" :
-        (bridgeRevision >= 6 ? "搜索完成后，按编号选择要控制的屏幕。" :
-            relayReady ? "当前转发固件仅支持单屏。操作前请让其他旧版 2.9 寸屏断电。" : "先连接 4.2 寸转发屏。");
+    $("#target-help").hidden = selected && !r2 && !storageUnavailable;
+    $("#target-help").textContent = storageUnavailable ? "浏览器存储不可用，当前登记只在此页面保留。" :
+        r2 ? "这台 4.2 寸转发屏是 R2。纯时钟需要 R3 或更新的转发固件。" :
+        bridgeRevision >= 6 ? "搜索会保存有编号的设备。点卡片上的「选用此屏」开始控制。" :
+        relayReady ? "旧版转发只返回一条无编号回执。控制前请只给目标旧屏上电。" : "连接 4.2 寸转发屏后，可搜索或选用已保存的屏幕。";
     $("#image-help").hidden = imageReady;
     $("#image-help").textContent = r2 ? "这台 4.2 寸转发屏是 R2。传图需要 R3 或更新的转发固件。" :
         "连接 R3 或更新的转发屏并选用 2.9 寸屏后即可上传。";
@@ -130,12 +137,75 @@ function buttons() {
 function clearTarget() {
     targetState = "missing";
     activeTarget = 0;
-    targets.clear();
-    $("#target-picker").replaceChildren();
     $("#target-label").textContent = "Stellar-L 2.9 寸";
     $("#page").textContent = "—";
     $("#clock").textContent = "—";
     clearClockDetails();
+}
+
+function restoreTargets(bridge) {
+    directoryBridge = bridge;
+    targets.clear();
+    foundTargets.clear();
+    scanFinished = false;
+    if (bridge) {
+        try {
+            const records = JSON.parse(localStorage.getItem("stellar-screens:" + bridge));
+            for (const entry of Array.isArray(records) ? records : []) {
+                if (entry && Number.isInteger(entry.id) && entry.id >= 1 && entry.id <= 8 &&
+                    Number.isInteger(entry.page) && entry.page >= 0 && entry.page <= 15 && Number.isFinite(entry.seenAt)) {
+                    targets.set(entry.id, {page: entry.page, seenAt: entry.seenAt});
+                }
+            }
+        } catch { /* The next search can rebuild the list. */ }
+    }
+    renderTargets();
+}
+
+function saveTargets() {
+    if (!directoryBridge) return;
+    try {
+        localStorage.setItem("stellar-screens:" + directoryBridge,
+            JSON.stringify(Array.from(targets, ([id, record]) => ({id, ...record}))));
+        storageUnavailable = false;
+    } catch { storageUnavailable = true; }
+}
+
+function renderTargets() {
+    const fleet = $("#target-fleet");
+    const cards = document.createDocumentFragment();
+    for (const [id, record] of [...targets].sort(([a], [b]) => a - b)) {
+        const card = $("#target-card").content.firstElementChild.cloneNode(true);
+        const selected = activeTarget === id;
+        card.classList.toggle("selected", selected);
+        card.querySelector(".screen-name").textContent = screenName(id);
+        card.querySelector(".screen-presence").textContent =
+            selected ? targetState === "checking" ? "正在核对" : "正在控制" :
+            foundTargets.has(id) ? "已应答" : scanFinished ? "本次未发现" : "已保存";
+        card.querySelector(".screen-page").textContent = PAGES[record.page] || "其它页面";
+        card.querySelector(".screen-seen").textContent = new Date(record.seenAt).toLocaleString();
+        const use = card.querySelector("[data-screen-use]");
+        use.dataset.screenUse = String(id);
+        use.textContent = selected ? "当前屏幕" : "选用此屏";
+        use.setAttribute("aria-label", `选用 ${screenName(id)}`);
+        const remove = card.querySelector("[data-screen-remove]");
+        remove.dataset.screenRemove = String(id);
+        remove.setAttribute("aria-label", `取消登记 ${screenName(id)}`);
+        cards.append(card);
+    }
+    fleet.replaceChildren(cards);
+    fleet.hidden = !targets.size;
+    $("#target-count").textContent = `${targets.size} 台`;
+}
+
+function rememberTarget(id, page) {
+    foundTargets.add(id);
+    const record = targets.get(id);
+    const now = Date.now();
+    if (record?.page === page && now - record.seenAt < 1000) return;
+    targets.set(id, {page, seenAt: now});
+    saveTargets();
+    renderTargets();
 }
 
 function clearClockDetails() {
@@ -160,9 +230,12 @@ function complete(message, error = false) {
 function replyTimedOut() {
     const job = pending;
     if (!job) return;
+    if (job.op === DISCOVER) {
+        finishSearch(true);
+        return;
+    }
     const canConfirm = !job.statusOnly && targetState === "selected" && (job.op === 1 || job.op === 2);
-    complete(job.op === DISCOVER && targets.size ? `已找到 ${targets.size} 台，搜索未确认结束。` :
-        job.confirm ? "读回目标状态超时，仍无法确认操作结果。" :
+    complete(job.confirm ? "读回目标状态超时，仍无法确认操作结果。" :
         job.op === 0 && !job.statusOnly ? "搜索超时，未收到 2.9 寸回执。" :
         "未收到 2.9 寸的完成回执，结果待确认。", true);
     if (canConfirm) send(0, 0, "正在读回目标状态…", { confirm: job });
@@ -181,6 +254,14 @@ function confirmStatus(job, page, seconds) {
 
 function screenName(id) {
     return `Stellar-L ${String(id).padStart(2, "0")}`;
+}
+
+function finishSearch(timedOut = false) {
+    scanFinished = !timedOut;
+    renderTargets();
+    const result = foundTargets.size ? `本次找到 ${foundTargets.size} 台，已保存 ${targets.size} 台。` :
+        targets.size ? `本次未收到编号设备应答，已保存的 ${targets.size} 台仍在列表中。` : "本次未收到带编号的屏幕应答。";
+    complete(result + (timedOut ? "搜索结束回执超时。" : ""), timedOut || !foundTargets.size);
 }
 
 function apiDevice() {
@@ -202,10 +283,7 @@ function notified(event) {
         if (bytes[11] === 0 && !pending.statusOnly && pending.op < IMAGE_START) show(pending.op === 0 ? "4.2 寸正在搜索，等待目标屏回执。" : "OM6626 已接收，等待 2.9 寸屏回执。");
         else if (bytes[11] === 4) complete("4.2 寸正在刷新或转发。等它空闲后再试。", true);
         else if (bytes[11] === 5) replyTimedOut();
-        else if (bytes[11] === 6 && pending.op === DISCOVER) {
-            complete(targets.size ? `已找到 ${targets.size} 台，选择编号后可单独控制。` :
-                "未搜到编号屏。多屏需要每台 2.9 寸使用不同编号的 R7 固件。", !targets.size);
-        }
+        else if (bytes[11] === 6 && pending.op === DISCOVER) finishSearch();
         return;
     }
     if (!(bytes[2] & 0x80) || bytes[13] !== 0x29) return;
@@ -217,13 +295,9 @@ function notified(event) {
     const page = bytes[12] & 0xf;
     if (pending.op === DISCOVER) {
         const id = bytes[12] >>> 4;
-        if (bytes[11] !== 1 || id < 1 || id > 8 || targets.has(id)) return;
-        targets.set(id, {page, seconds});
-        const picker = $("#target-picker");
-        const following = Array.from(picker.options).find(option => Number(option.value) > id);
-        picker.add(new Option(screenName(id), id), following || null);
-        targetState = "found";
-        status("#message", `已发现 ${targets.size} 台，仍在搜索…`);
+        if (bytes[11] !== 1 || id < 1 || id > 8 || foundTargets.has(id)) return;
+        rememberTarget(id, page);
+        status("#message", `本次已发现 ${foundTargets.size} 台，仍在搜索…`);
         buttons();
         return;
     }
@@ -236,6 +310,7 @@ function notified(event) {
         return;
     }
     showTargetStatus(page, seconds);
+    if (bytes[11] === 1 && activeTarget) rememberTarget(activeTarget, page);
     if (bytes[11] === 1 && pending.statusOnly) {
         pending.onReply?.({seconds, phase: bytes[12] >>> 4,
             rtt: performance.now() - pending.sentMono, started: pending.sentAt, mono: pending.sentMono});
@@ -248,7 +323,7 @@ function notified(event) {
             return;
         }
         targetState = "found";
-        complete("已找到 2.9 寸。点击「选用此屏」后可发送命令。");
+        complete("已收到一条无编号应答。确认只有目标旧屏上电后，可选用此屏。");
     } else if (bytes[11] === 1) complete("2.9 寸屏已确认 · " + $("#page").textContent);
     else if (bytes[11] === 2) complete("2.9 寸已收到命令，面板刷新超时。", true);
     else complete("2.9 寸拒绝命令，状态 " + bytes[11] + "。", true);
@@ -260,9 +335,23 @@ async function checkBridge(control) {
     if (config.byteLength !== 15 || ![2, 5].includes(config.getUint8(7))) {
         throw new Error("4.2 寸返回了未知型号。");
     }
+    const wasAddressed = bridgeRevision >= 6;
     bridgeRevision = config.getUint8(13);
     relayReady = bridgeRevision >= 2 && bridgeRevision <= 6;
-    if (!relayReady) clearTarget();
+    if (!relayReady || wasAddressed !== (bridgeRevision >= 6)) {
+        clearTarget();
+        foundTargets.clear();
+        scanFinished = false;
+        renderTargets();
+    }
+    if (relayReady) {
+        const bridge = device.id || device.name;
+        if (bridge && bridge !== directoryBridge) {
+            clearTarget();
+            restoreTargets(bridge);
+            try { localStorage.setItem(LAST_RELAY, bridge); } catch { storageUnavailable = true; }
+        }
+    }
     if (targetState === "missing") {
         status("#message", relayReady ? "可通过 4.2 寸搜索目标屏。" : "4.2 寸需更新到 R2 才能搜索目标屏。");
     }
@@ -277,6 +366,9 @@ function disconnected(event) {
     relayReady = false;
     bridgeRevision = 0;
     clearTarget();
+    foundTargets.clear();
+    scanFinished = false;
+    renderTargets();
     show("蓝牙已断开。可重新连接所选设备。", false, "#bridge-status");
     complete("连接 4.2 寸后即可搜索。", true);
 }
@@ -366,6 +458,9 @@ $("#check-bridge").addEventListener("click", async () => {
     } catch (error) {
         relayReady = false;
         clearTarget();
+        foundTargets.clear();
+        scanFinished = false;
+        renderTargets();
         show(error.message, true, "#bridge-status");
         status("#message", "请先检查 4.2 寸蓝牙连接。");
     } finally {
@@ -380,7 +475,7 @@ function send(op, argument, message, {token, pixels, confirm, statusOnly, onRepl
     if (addressed && op !== DISCOVER && !activeTarget) return Promise.resolve(false);
     if (op === 0 && !confirm && !statusOnly) clearTarget();
     token ??= crypto.getRandomValues(new Uint32Array(1))[0] || 1;
-    if (addressed) token = ((token & 0x0fffffff) + activeTarget * 0x10000000) || 1;
+    if (addressed) token = ((token & 0x0fffffff) + (op === DISCOVER ? 0 : activeTarget) * 0x10000000) || 1;
     const wireOp = addressed ? op | ADDRESSED : op;
     return new Promise(resolve => {
         const timer = setTimeout(replyTimedOut, op === IMAGE_DATA ? 7000 : 60000);
@@ -397,22 +492,63 @@ function send(op, argument, message, {token, pixels, confirm, statusOnly, onRepl
 
 $("#scan-target").addEventListener("click", () => {
     if (bridgeRevision >= 6) {
-        clearTarget();
-        send(DISCOVER, 0, "正在搜索 2.9 寸屏幕，约需 32 秒…");
+        foundTargets.clear();
+        scanFinished = false;
+        renderTargets();
+        send(DISCOVER, 0, "正在搜索附近屏幕，约需 32 秒…");
     } else {
         send(0, 0, "正在通过 2.4 GHz 搜索 2.9 寸…");
     }
 });
-$("#target-picker").addEventListener("change", buttons);
+$("#target-fleet").addEventListener("click", async event => {
+    const button = event.target.closest("button");
+    if (!button || button.disabled) return;
+    if (button.dataset.screenRemove) {
+        const id = Number(button.dataset.screenRemove);
+        if (activeTarget === id) clearTarget();
+        targets.delete(id);
+        foundTargets.delete(id);
+        saveTargets();
+        renderTargets();
+        show(`已取消登记 ${screenName(id)}。`);
+        buttons();
+        return;
+    }
+    const id = Number(button.dataset.screenUse);
+    if (!targets.has(id) || bridgeRevision < 6 || !characteristic || pending || bridgeBusy || uploading || clockBusy) return;
+    const control = characteristic;
+    clearTarget();
+    activeTarget = id;
+    targetState = "checking";
+    $("#target-label").textContent = `正在核对 ${screenName(id)}`;
+    renderTargets();
+    show(`正在读取 ${screenName(id)} 的实机状态…`);
+    buttons();
+    try {
+        await clockStatus();
+    } catch {
+        if (characteristic !== control || activeTarget !== id) return;
+        clearTarget();
+        foundTargets.delete(id);
+        renderTargets();
+        buttons();
+        show(`${screenName(id)} 暂无应答。可再次选用或搜索。`, true);
+        return;
+    }
+    if (characteristic !== control || activeTarget !== id) return;
+    targetState = "selected";
+    $("#target-label").textContent = `正在控制 ${screenName(id)}`;
+    renderTargets();
+    show(`已选用 ${screenName(id)}。`);
+    buttons();
+    $("#target-label").focus();
+    runClock(null, () => initializeClock(true));
+});
 $("#use-target").addEventListener("click", () => {
     if ($("#use-target").disabled || !relayReady || pending) return;
-    activeTarget = Number($("#target-picker").value);
-    const selected = targets.get(activeTarget);
-    if (selected) showTargetStatus(selected.page, selected.seconds);
-    $("#target-label").textContent = activeTarget ? `正在控制 ${screenName(activeTarget)}` : "Stellar-L 2.9 寸";
     clearClockDetails();
     targetState = "selected";
-    show(activeTarget ? `已选用 ${screenName(activeTarget)}。` : "已选用 Stellar-L 2.9 寸，可校时或切换页面。");
+    show("已选用单台旧版 Stellar-L，可校时或切换页面。");
     buttons();
     if (bridgeRevision >= 5) runClock(null, initializeClock);
 });
@@ -524,8 +660,8 @@ async function beginObservation() {
     status("#clock-status", "已对齐时间并记录起点。到时会自动复测，也可手动点一次「复测并保存」。");
 }
 
-async function initializeClock() {
-    await clockStatus();
+async function initializeClock(statusChecked = false) {
+    if (!statusChecked) await clockStatus();
     const profile = loadProfile();
     let current = await clockConfig();
     if (profile.minutes && profile.minutes !== current.minutes)
@@ -882,5 +1018,7 @@ async function startLocalApi() {
     }, 1000);
 }
 
+try { restoreTargets(localStorage.getItem(LAST_RELAY) || ""); }
+catch { storageUnavailable = true; }
 buttons();
 startLocalApi();

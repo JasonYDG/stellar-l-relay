@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stellar-L 无线控制台</title>
-  <link rel="stylesheet" href="style.css?v=12">
-  <script src="app.js?v=16" defer></script>
+  <link rel="stylesheet" href="style.css?v=17">
+  <script src="app.js?v=17" defer></script>
 </head>
 <body>
   <main>
@@ -23,15 +23,27 @@
       <p id="bridge-status" role="status">扫描后，在浏览器列表里选择 E42-Relay 设备。</p>
     </section>
     <section>
-      <h2>2.9 寸目标屏</h2>
-      <button id="scan-target" class="primary" disabled>搜索 2.9 寸屏幕</button>
+      <div class="screen-heading">
+        <h2>我的屏幕 <span id="target-count">0 台</span></h2>
+        <button id="scan-target" class="primary" disabled>搜索附近屏幕</button>
+      </div>
       <p id="message" role="status">连接 4.2 寸后即可搜索。</p>
+      <div id="target-fleet" class="screen-list" aria-label="已保存的 2.9 寸屏幕" hidden></div>
+      <template id="target-card">
+        <article class="screen-card">
+          <h3 class="screen-name"></h3>
+          <p class="screen-presence"></p>
+          <dl><div><dt>最后页面</dt><dd class="screen-page"></dd></div>
+              <div><dt>最后应答</dt><dd class="screen-seen"></dd></div></dl>
+          <div class="actions">
+            <button class="primary" data-screen-use>选用此屏</button>
+            <button data-screen-remove>取消登记</button>
+          </div>
+        </article>
+      </template>
       <div id="target-result" class="target-result" hidden>
         <div>
-          <strong id="target-label">Stellar-L 2.9 寸</strong>
-          <label id="target-choice" class="target-controls" hidden>设备
-            <select id="target-picker" aria-label="选择 2.9 寸屏幕"></select>
-          </label>
+          <strong id="target-label" tabindex="-1">Stellar-L 2.9 寸</strong>
           <dl><div><dt>当前页面</dt><dd id="page">—</dd></div><div><dt>读回时间</dt><dd id="clock">—</dd></div></dl>
         </div>
         <button id="use-target" class="primary" disabled>选用此屏</button>
