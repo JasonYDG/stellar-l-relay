@@ -2,9 +2,13 @@
 
 const SERVICE = "eccb3c47-dafc-3296-ba96-605efd44e4ac";
 const CONTROL = "6bc61b23-f80f-3979-b2b1-a6f823bc8064";
+const RELEASE_LINK = Uint8Array.of(0xf3, 0x42, 1);
 const EPOCH = Date.UTC(2000, 0, 1);
-const PAGES = ["时钟月历", "月历", "图片日历", "自定义图片", "自定义页面", "自定义页面", "自定义图片日历", "纯时钟"];
+const PAGES = ["时钟月历", "月历", "图片日历", "自定义图片", "自定义页面", "自定义页面", "自定义图片日历", "纯时钟", "", "API 数据"];
 const IMAGE_START = 5, IMAGE_DATA = 6, IMAGE_END = 7, IMAGE_ABORT = 8;
+const CLOCK_CONFIG = 9, RATE_FLAG = 65536, RATE_NOMINAL = 31250, RATE_LIMIT = 1024;
+const OBSERVE_MS = 60000;
+const imageCommand = op => op >= IMAGE_START && op <= IMAGE_ABORT;
 const GALLERY = [
     {id: "mist-ridge", title: "云岫"},
     {id: "headland", title: "岬角灯塔"},
@@ -47,6 +51,9 @@ let bridgeRevision = 0;
 let bridgeBusy = false;
 let targetState = "missing";
 let uploading = false;
+let clockBusy = false;
+let clockInfo, observation;
+let retryObservationAt = 0;
 let preparedImage;
 let imagePreparation = 0;
 let selectedArtwork;
@@ -70,25 +77,36 @@ function buttons() {
     $("#scan-bridge").classList.toggle("primary", !device);
     $("#connect").disabled = bridgeBusy || !device || !!characteristic;
     $("#connect").classList.toggle("primary", !!device && !characteristic);
-    $("#disconnect").disabled = !characteristic;
-    $("#check-bridge").disabled = !characteristic || bridgeBusy || !!pending || uploading;
-    const ready = relayReady && !bridgeBusy && !pending && !uploading;
+    $("#disconnect").disabled = !characteristic || bridgeBusy;
+    $("#check-bridge").disabled = !characteristic || bridgeBusy || !!pending || uploading || clockBusy;
+    const ready = relayReady && !bridgeBusy && !pending && !uploading && !clockBusy;
     $("#scan-target").disabled = !ready;
     $("#target-result").hidden = targetState === "missing";
     $("#use-target").hidden = targetState === "selected";
     $("#use-target").disabled = !ready || targetState !== "found";
     const selected = targetState === "selected";
+    const remaining = observation ? Math.max(0, Math.ceil((observation.nextAt - Date.now()) / 1000)) : 0;
+    $("#read-clock").disabled = !ready || !selected || remaining > 0;
+    $("#read-clock").textContent = observation ? "复测并保存" : "检测时间偏差";
+    $("#sync-clock").disabled = !ready || !selected;
+    $("#sync-clock").textContent = observation ? "重新校时并观测" :
+        clockInfo?.supportsStorage ? "校时并开始观测" : "同步电脑时间";
+    $("#clock-observation").textContent = observation ?
+        (remaining ? `正在观测 · ${Math.floor(remaining / 60)} 分 ${String(remaining % 60).padStart(2, "0")} 秒后复测` :
+            "观测时间已到，可以复测并保存。") : "";
+    $("#apply-refresh").disabled = !ready || !selected || bridgeRevision < 5;
+    $("#refresh-interval").disabled = $("#apply-refresh").disabled;
     const imageReady = selected && bridgeRevision >= 3;
     document.querySelectorAll("[data-op]").forEach(button => {
         button.disabled = !ready || !selected || (button.hasAttribute("data-r3") && !imageReady);
     });
     const r2 = bridgeRevision === 2;
     $("#target-help").hidden = selected && !r2;
-    $("#target-help").textContent = r2 ? "这台 4.2 寸转发屏是 R2。纯时钟需要 R3/R4 转发固件。" :
+    $("#target-help").textContent = r2 ? "这台 4.2 寸转发屏是 R2。纯时钟需要 R3 或更新的转发固件。" :
         (relayReady ? "搜索并选用 2.9 寸屏后即可控制。" : "先连接 4.2 寸转发屏。");
     $("#image-help").hidden = imageReady;
-    $("#image-help").textContent = r2 ? "这台 4.2 寸转发屏是 R2。传图需要 R3/R4 转发固件。" :
-        "连接 R3/R4 转发屏并选用 2.9 寸屏后即可上传。";
+    $("#image-help").textContent = r2 ? "这台 4.2 寸转发屏是 R2。传图需要 R3 或更新的转发固件。" :
+        "连接 R3 或更新的转发屏并选用 2.9 寸屏后即可上传。";
     $("#image-file").disabled = uploading;
     $("#image-layout").disabled = uploading;
     $("#gallery").querySelectorAll("button").forEach(button => {
@@ -102,13 +120,20 @@ function clearTarget() {
     targetState = "missing";
     $("#page").textContent = "—";
     $("#clock").textContent = "—";
+    $("#clock-offset").textContent = "—";
+    $("#refresh-current").textContent = "—";
+    $("#rate-current").textContent = "—";
+    $("#daily-drift").textContent = "—";
+    clockInfo = observation = undefined;
+    retryObservationAt = 0;
 }
 
 function complete(message, error = false) {
     const job = pending;
     if (job) clearTimeout(job.timer);
     pending = null;
-    if (message) show(message, error, job?.op >= IMAGE_START ? "#upload-status" : "#message");
+    if (message) show(message, error, imageCommand(job?.op) ? "#upload-status" :
+        job?.statusOnly || job?.op === CLOCK_CONFIG ? "#clock-status" : "#message");
     buttons();
     job?.resolve(!error);
 }
@@ -116,9 +141,9 @@ function complete(message, error = false) {
 function replyTimedOut() {
     const job = pending;
     if (!job) return;
-    const canConfirm = targetState === "selected" && (job.op === 1 || job.op === 2);
+    const canConfirm = !job.statusOnly && targetState === "selected" && (job.op === 1 || job.op === 2);
     complete(job.confirm ? "读回目标状态超时，仍无法确认操作结果。" :
-        job.op === 0 ? "搜索超时，未收到 2.9 寸回执。" :
+        job.op === 0 && !job.statusOnly ? "搜索超时，未收到 2.9 寸回执。" :
         "未收到 2.9 寸的完成回执，结果待确认。", true);
     if (canConfirm) send(0, 0, "正在读回目标状态…", { confirm: job });
 }
@@ -141,20 +166,34 @@ function notified(event) {
     if (bytes[0] !== 0x72 || bytes[1] !== 1 || raw.getUint16(14, true) !== checksum(bytes) ||
         raw.getUint32(3, true) !== pending.token || (bytes[2] & 0x3f) !== pending.op) return;
     if (bytes[2] & 0x40 && bytes[13] === 0x42) {
-        if (bytes[11] === 0 && pending.op < IMAGE_START) show(pending.op === 0 ? "4.2 寸正在搜索，等待目标屏回执。" : "OM6626 已接收，等待 2.9 寸屏回执。");
+        if (bytes[11] === 0 && !pending.statusOnly && pending.op < IMAGE_START) show(pending.op === 0 ? "4.2 寸正在搜索，等待目标屏回执。" : "OM6626 已接收，等待 2.9 寸屏回执。");
         else if (bytes[11] === 4) complete("4.2 寸正在刷新或转发。等它空闲后再试。", true);
         else if (bytes[11] === 5) replyTimedOut();
         return;
     }
     if (!(bytes[2] & 0x80) || bytes[13] !== 0x29) return;
-    if (bytes[11] === 1 && pending.op >= IMAGE_START && pending.op !== IMAGE_END) {
+    if (bytes[11] === 1 && imageCommand(pending.op) && pending.op !== IMAGE_END) {
         complete();
         return;
     }
     const seconds = raw.getUint32(7, true);
-    const page = bytes[12];
+    const page = bytes[12] & 0xf;
+    if (pending.op === CLOCK_CONFIG) {
+        if (bytes[11] === 1) pending.onReply?.({
+            period: seconds >>> 16 & 0x7fff, minutes: seconds & 0x7fff,
+            supportsStorage: !!(seconds & 0x80000000), stored: !!(seconds & 0x8000)
+        });
+        complete(bytes[11] === 1 ? "" : "屏幕未接受时钟设置。", bytes[11] !== 1);
+        return;
+    }
     $("#page").textContent = PAGES[page] ?? "其它页面 " + page;
     $("#clock").textContent = new Date(EPOCH + seconds * 1000).toISOString().slice(0, 19).replace("T", " ");
+    if (bytes[11] === 1 && pending.statusOnly) {
+        pending.onReply?.({seconds, phase: bytes[12] >>> 4,
+            rtt: performance.now() - pending.sentMono, started: pending.sentAt, mono: pending.sentMono});
+        complete();
+        return;
+    }
     if (bytes[11] === 1 && pending.op === 0) {
         if (pending.confirm) {
             confirmStatus(pending.confirm, page, seconds);
@@ -174,13 +213,13 @@ async function checkBridge(control) {
         throw new Error("4.2 寸返回了未知型号。");
     }
     bridgeRevision = config.getUint8(13);
-    relayReady = bridgeRevision >= 2 && bridgeRevision <= 4;
+    relayReady = bridgeRevision >= 2 && bridgeRevision <= 5;
     if (!relayReady) clearTarget();
     if (targetState === "missing") {
         status("#message", relayReady ? "可通过 4.2 寸搜索目标屏。" : "4.2 寸需更新到 R2 才能搜索目标屏。");
     }
     show(relayReady ? "4.2 寸蓝牙已连接 · 转发固件 R" + bridgeRevision + "。" :
-        "4.2 寸蓝牙已连接。请安装支持转发的 R3/R4 固件。", !relayReady, "#bridge-status");
+        "4.2 寸蓝牙已连接。请安装支持转发的固件。", !relayReady, "#bridge-status");
 }
 
 function disconnected(event) {
@@ -203,7 +242,9 @@ $("#scan-bridge").addEventListener("click", async () => {
     buttons();
     status("#bridge-status", "正在扫描。请在浏览器列表里选择设备。");
     try {
-        const selected = await navigator.bluetooth.requestDevice({filters: [{namePrefix: "E42-Relay-", services: [SERVICE]}]});
+        const selected = await navigator.bluetooth.requestDevice({
+            filters: [{namePrefix: "E42-Relay-"}], optionalServices: [SERVICE],
+        });
         device?.removeEventListener("gattserverdisconnected", disconnected);
         device = selected;
         device.addEventListener("gattserverdisconnected", disconnected);
@@ -242,7 +283,32 @@ $("#connect").addEventListener("click", async () => {
     }
 });
 
-$("#disconnect").addEventListener("click", () => device?.gatt?.disconnect());
+$("#disconnect").addEventListener("click", async () => {
+    if (!characteristic || bridgeBusy) return;
+    const selected = device;
+    const control = characteristic;
+    bridgeBusy = true;
+    buttons();
+    status("#bridge-status", "正在释放 4.2 寸蓝牙连接…");
+    let disconnectListener, timeout;
+    try {
+        if (bridgeRevision === 5) {
+            await new Promise(resolve => {
+                disconnectListener = resolve;
+                selected.addEventListener("gattserverdisconnected", disconnectListener, {once: true});
+                timeout = setTimeout(resolve, 1200);
+                Promise.resolve().then(() => control.writeValueWithResponse ?
+                    control.writeValueWithResponse(RELEASE_LINK) : control.writeValue(RELEASE_LINK)).catch(resolve);
+            });
+        }
+    } finally {
+        clearTimeout(timeout);
+        if (disconnectListener) selected.removeEventListener("gattserverdisconnected", disconnectListener);
+        if (selected.gatt.connected) selected.gatt.disconnect();
+        bridgeBusy = false;
+        buttons();
+    }
+});
 $("#check-bridge").addEventListener("click", async () => {
     if (!characteristic || bridgeBusy || pending) return;
     bridgeBusy = true;
@@ -260,15 +326,15 @@ $("#check-bridge").addEventListener("click", async () => {
     }
 });
 
-function send(op, argument, message, {token, pixels, confirm} = {}) {
+function send(op, argument, message, {token, pixels, confirm, statusOnly, onReply} = {}) {
     if (!characteristic || !relayReady || bridgeBusy || pending) return Promise.resolve(false);
-    if (op === 0 && !confirm) clearTarget();
+    if (op === 0 && !confirm && !statusOnly) clearTarget();
     token ??= crypto.getRandomValues(new Uint32Array(1))[0] || 1;
     return new Promise(resolve => {
         const timer = setTimeout(replyTimedOut, op === IMAGE_DATA ? 7000 : 60000);
-        pending = {op, token, timer, resolve, argument, sentAt: Date.now(), confirm};
+        pending = {op, token, timer, resolve, argument, sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply};
         buttons();
-        if (message) show(message, false, op >= IMAGE_START ? "#upload-status" : "#message");
+        if (message) show(message, false, imageCommand(op) ? "#upload-status" : "#message");
         const packet = requestPacket(op, token, argument, pixels);
         const control = characteristic;
         Promise.resolve().then(() => control.writeValueWithResponse ? control.writeValueWithResponse(packet) : control.writeValue(packet)).catch(error => {
@@ -283,14 +349,226 @@ $("#use-target").addEventListener("click", () => {
     targetState = "selected";
     show("已选用 Stellar-L 2.9 寸，可校时或切换页面。");
     buttons();
+    if (bridgeRevision >= 5) runClock(null, initializeClock);
 });
 document.querySelectorAll("[data-op]").forEach(button => button.addEventListener("click", () => {
     if (button.disabled || targetState !== "selected") return;
-    const op = Number(button.dataset.op);
-    const now = new Date();
-    const argument = op === 1 ? Math.floor((now.getTime() - EPOCH) / 1000) - now.getTimezoneOffset() * 60 : Number(button.dataset.page);
-    send(op, argument, "发送 · " + button.textContent);
+    send(2, Number(button.dataset.page), "发送 · " + button.textContent);
 }));
+
+function localSeconds(stamp) {
+    return (stamp - EPOCH) / 1000 - new Date(stamp).getTimezoneOffset() * 60;
+}
+
+async function clockStatus() {
+    let response;
+    if (!await send(0, 0, "", {statusOnly: true, onReply: value => { response = value; }}))
+        throw new Error("读不到目标屏时间。");
+    return response;
+}
+
+async function measureClock() {
+    let sample = await clockStatus();
+    const precise = !!clockInfo?.supportsStorage;
+    const more = precise ? 2 : sample.rtt > 1000 ? 1 : 0;
+    for (let i = 0; i < more; i++) {
+        const candidate = await clockStatus();
+        if (candidate.rtt < sample.rtt) sample = candidate;
+    }
+    const at = sample.started + sample.rtt / 2;
+    const step = precise ? 1 / 16 : 1;
+    return {
+        at, mono: sample.mono + sample.rtt / 2, origin: performance.timeOrigin,
+        zone: new Date(at).getTimezoneOffset(),
+        offset: sample.seconds + (precise ? sample.phase * step : 0) + step / 2 - localSeconds(at),
+        error: step / 2 + sample.rtt / 2000
+    };
+}
+
+function displayOffset(sample) {
+    const offset = Math.round(sample.offset);
+    const magnitude = Math.abs(offset);
+    $("#clock-offset").textContent = offset === 0 ? "约 0 秒" :
+        `${offset > 0 ? "快" : "慢"} ${magnitude >= 60 ? Math.floor(magnitude / 60) + " 分 " : ""}${magnitude % 60} 秒`;
+}
+
+async function clockConfig(argument = 0) {
+    let response;
+    if (!await send(CLOCK_CONFIG, argument, "", {onReply: value => { response = value; }}))
+        throw new Error("无法读取或应用设置。请确认两块屏都已更新。");
+    const select = $("#refresh-interval");
+    const entry = Array.from(select.options).find(option => Number(option.value) === response.minutes);
+    if (!entry || !response.period) throw new Error("屏幕返回的时钟设置无效。");
+    select.value = entry.value;
+    $("#refresh-current").textContent = entry.text;
+    const ppm = Math.round((response.period / RATE_NOMINAL - 1) * 1000000);
+    $("#rate-current").textContent = `${ppm > 0 ? "+" : ""}${ppm} ppm${response.stored ? " · 屏幕已保存" : ""}`;
+    clockInfo = response;
+    return response;
+}
+
+function profileKey() {
+    return `stellar-clock-profile:${device.id || device.name}`;
+}
+
+function loadProfile() {
+    try { return JSON.parse(localStorage.getItem(profileKey())) || {}; }
+    catch { return {}; }
+}
+
+function saveProfile(change) {
+    try { localStorage.setItem(profileKey(), JSON.stringify({...loadProfile(), ...change})); }
+    catch { /* Current settings still apply to the connected screen. */ }
+}
+
+function displayDailyDrift(seconds) {
+    if (typeof seconds !== "number") return;
+    const rounded = Math.round(seconds);
+    $("#daily-drift").textContent = rounded ?
+        `约${rounded > 0 ? "快" : "慢"} ${Math.abs(rounded)} 秒/天` : "约 0 秒/天";
+}
+
+function saveObservation(value) {
+    observation = value;
+    retryObservationAt = 0;
+    saveProfile({observation: value || null});
+}
+
+async function runClock(button, work) {
+    if (clockBusy || pending || uploading || bridgeBusy || targetState !== "selected" ||
+        !characteristic || (button && $(button).disabled)) return;
+    clockBusy = true;
+    buttons();
+    status("#clock-status", "正在读取 2.9 寸屏…");
+    try {
+        await work();
+    } catch (error) {
+        status("#clock-status", error.message, true);
+        retryObservationAt = Date.now() + OBSERVE_MS;
+    } finally {
+        clockBusy = false;
+        buttons();
+    }
+}
+
+async function beginObservation() {
+    const sample = await syncAndReadBack();
+    if (sample.error > 0.5) throw new Error("这次连接延迟过大，请重新开始观测。");
+    saveObservation({...sample, period: clockInfo.period, nextAt: sample.at + OBSERVE_MS});
+    status("#clock-status", "已对齐时间并记录起点。到时会自动复测，也可手动点一次「复测并保存」。");
+}
+
+async function initializeClock() {
+    await clockStatus();
+    const profile = loadProfile();
+    let current = await clockConfig();
+    if (profile.minutes && profile.minutes !== current.minutes)
+        current = await clockConfig(profile.minutes);
+    if (!current.supportsStorage) {
+        status("#clock-status", "此版本可校时。自动观测和屏上保存需要更新 2.9 寸固件。");
+        return;
+    }
+    const prior = profile.observation;
+    if (prior && prior.period === current.period && Date.now() >= prior.at &&
+        Date.now() - prior.at <= 604800000) {
+        saveObservation({...prior, nextAt: Math.min(prior.nextAt, Date.now() + OBSERVE_MS)});
+        status("#clock-status", "已接续上次的观测，期间保留屏幕原来的走时。");
+        return;
+    }
+    if (current.stored) {
+        saveObservation(null);
+        displayDailyDrift(profile.days);
+        const sample = await measureClock();
+        displayOffset(sample);
+        if (Math.abs(sample.offset) > 2 + sample.error) await syncAndReadBack();
+        status("#clock-status", "已读回屏幕保存的走时补偿。");
+    } else {
+        await beginObservation();
+    }
+}
+
+async function syncAndReadBack() {
+    if (!await send(1, Math.floor(localSeconds(Date.now())), "", {statusOnly: true}))
+        throw new Error("校时未收到完成回执，请重新检测。");
+    const sample = await measureClock();
+    displayOffset(sample);
+    if (Math.abs(sample.offset) > 2 + sample.error)
+        throw new Error("读回仍有明显偏差，请再次同步。");
+    return sample;
+}
+
+async function finishObservation() {
+    const baseline = observation;
+    const sample = await measureClock();
+    displayOffset(sample);
+    const elapsed = (sample.at - baseline.at) / 1000;
+    const pcJump = sample.origin === baseline.origin && Math.abs(elapsed - (sample.mono - baseline.mono) / 1000) > 1;
+    const change = sample.offset - baseline.offset;
+    if (pcJump || sample.zone !== baseline.zone || elapsed < 0 || Math.abs(change) > elapsed * 0.073 + 2) {
+        saveObservation(null);
+        throw new Error("观测期间时间发生了跳变。请重新校时并开始观测。");
+    }
+    if (elapsed < OBSERVE_MS / 1000) return;
+    const uncertainty = sample.error + baseline.error;
+    const perDay = change * 86400 / elapsed;
+    displayDailyDrift(perDay);
+    if (sample.error > 0.5 || Math.abs(change) <= uncertainty) {
+        saveObservation({...baseline, nextAt: Date.now() + OBSERVE_MS});
+        status("#clock-status", "偏差接近测量误差，已自动延长观测。");
+        return;
+    }
+    const info = await clockConfig();
+    if (!info.supportsStorage || info.period !== baseline.period) {
+        saveObservation(null);
+        throw new Error("屏幕速率在观测期间改变。请重新开始观测。");
+    }
+    const period = Math.round(info.period * (1 + change / elapsed));
+    if (Math.abs(period - RATE_NOMINAL) > RATE_LIMIT) {
+        saveObservation(null);
+        throw new Error("测得的偏差超出屏幕可调范围。请重新开始观测。");
+    }
+    await clockConfig(RATE_FLAG + period);
+    const checked = await clockConfig();
+    if (checked.period !== period || !checked.stored)
+        throw new Error("屏幕尚未确认保存走时补偿。");
+    saveObservation(null);
+    saveProfile({days: perDay});
+    await syncAndReadBack();
+    status("#clock-status", "已保存到屏幕并重新校时。屏幕断开网页后继续按此速率走时。");
+}
+
+$("#read-clock").addEventListener("click", () => runClock("#read-clock", async () => {
+    if (observation) return finishObservation();
+    const sample = await measureClock();
+    displayOffset(sample);
+    status("#clock-status", `测量误差约 ±${Math.ceil(sample.error * 10) / 10} 秒。`);
+}));
+
+$("#sync-clock").addEventListener("click", () => runClock("#sync-clock", async () => {
+    await clockStatus();
+    if (bridgeRevision >= 5 && (await clockConfig()).supportsStorage) {
+        saveObservation(null);
+        return beginObservation();
+    }
+    await syncAndReadBack();
+    status("#clock-status", "已同步并读回屏幕时间。");
+}));
+
+$("#apply-refresh").addEventListener("click", () => runClock("#apply-refresh", async () => {
+    const minutes = Number($("#refresh-interval").value);
+    await clockStatus();
+    const config = await clockConfig(minutes);
+    if (config.minutes !== minutes) throw new Error("读回间隔与所选值不一致。");
+    saveProfile({minutes});
+    status("#clock-status", "已保存并读回全刷间隔。");
+}));
+
+setInterval(() => {
+    if (!observation) return;
+    buttons();
+    if (Date.now() >= Math.max(observation.nextAt, retryObservationAt))
+        runClock(null, finishObservation);
+}, 1000);
 
 function galleryPath(artwork, layout) {
     return `gallery/${artwork.id}-${layout === 6 ? 192 : 296}x128.png`;
@@ -302,6 +580,23 @@ function updateGallery() {
         image.width = layout === 6 ? 192 : 296;
         image.src = galleryPath(GALLERY[index], layout);
     });
+}
+
+function packPixels(preview) {
+    const {width, height, data} = preview;
+    const pixels = new Uint8Array(width * 16).fill(255);
+    const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    for (let y = 0; y < height; y++) {
+        const nativeX = height - 1 - y;
+        for (let x = 0; x < width; x++) {
+            const i = (y * width + x) * 4;
+            const gray = data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+            const black = gray < (bayer[(y % 4) * 4 + x % 4] + 0.5) * 16;
+            data.fill(black ? 0 : 255, i, i + 3);
+            if (black) pixels[x * 16 + (nativeX >> 3)] &= ~(0x80 >> (nativeX & 7));
+        }
+    }
+    return pixels;
 }
 
 async function prepareImage() {
@@ -340,18 +635,7 @@ async function prepareImage() {
         ctx.drawImage(image, (width - image.width * scale) / 2, (height - image.height * scale) / 2, image.width * scale, image.height * scale);
         image.close();
         const preview = ctx.getImageData(0, 0, width, height);
-        const pixels = new Uint8Array(width * 16).fill(255);
-        const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-        for (let y = 0; y < height; y++) {
-            const nativeX = height - 1 - y;
-            for (let x = 0; x < width; x++) {
-                const i = (y * width + x) * 4;
-                const gray = preview.data[i] * 0.299 + preview.data[i + 1] * 0.587 + preview.data[i + 2] * 0.114;
-                const black = gray < (bayer[(y % 4) * 4 + x % 4] + 0.5) * 16;
-                preview.data.fill(black ? 0 : 255, i, i + 3);
-                if (black) pixels[x * 16 + (nativeX >> 3)] &= ~(0x80 >> (nativeX & 7));
-            }
-        }
+        const pixels = packPixels(preview);
         ctx.putImageData(preview, 0, 0);
         canvas.hidden = false;
         preparedImage = {layout, pixels};
@@ -392,11 +676,10 @@ $("#image-layout").addEventListener("change", () => {
     updateGallery();
     prepareImage();
 });
-$("#upload").addEventListener("click", async () => {
-    if ($("#upload").disabled || !preparedImage || uploading || pending ||
-        !characteristic || targetState !== "selected" || bridgeRevision < 3) return;
+async function upload({layout, pixels}) {
+    if (uploading || clockBusy || pending || bridgeBusy || !characteristic ||
+        targetState !== "selected" || bridgeRevision < (layout === 9 ? 5 : 3)) return false;
     const control = characteristic;
-    const {layout, pixels} = preparedImage;
     const prefix = ((crypto.getRandomValues(new Uint32Array(1))[0] & 0xfffff) || 1) * 4096;
     const progress = $("#upload-progress");
     const metrics = $("#upload-metrics");
@@ -431,16 +714,100 @@ $("#upload").addEventListener("click", async () => {
             throw new Error("图片刷新没有完成。");
         }
         status("#upload-status", "2.9 寸已确认图片刷新完成。");
+        return true;
     } catch (error) {
         status("#upload-status", error.message, true);
         if (started && characteristic === control) {
             await send(IMAGE_ABORT, 0, "", {token: prefix + 4093});
             status("#upload-status", error.message, true);
         }
+        return false;
     } finally {
         uploading = false;
         buttons();
     }
+}
+
+$("#upload").addEventListener("click", () => {
+    if (!$("#upload").disabled) upload(preparedImage);
 });
 
+function dataCard({title, lines}) {
+    const text = [title, ...lines];
+    if (text.every(line => /^[ -~]{0,33}$/.test(line))) {
+        const pixels = new Uint8Array(128);
+        const encoder = new TextEncoder();
+        text.forEach((line, index) => pixels.set(encoder.encode(line), index * 34));
+        return {layout: 9, pixels};
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = 296;
+    canvas.height = 128;
+    const context = canvas.getContext("2d", {willReadFrequently: true});
+    context.fillStyle = "white";
+    context.fillRect(0, 0, 296, 128);
+    context.fillStyle = "black";
+    context.textBaseline = "middle";
+    context.font = "600 22px 'Microsoft YaHei UI', sans-serif";
+    context.fillText(title, 14, 23, 268);
+    context.fillRect(14, 41, 268, 1);
+    context.font = "16px 'Microsoft YaHei UI', sans-serif";
+    lines.forEach((line, index) => context.fillText(line, 14, 63 + index * 31, 268));
+    return {layout: 3, pixels: packPixels(context.getImageData(0, 0, 296, 128))};
+}
+
+async function startLocalApi() {
+    if (!["127.0.0.1", "localhost"].includes(location.hostname)) return;
+    let key;
+    try {
+        const reply = await fetch("/api/local", {cache: "no-store"});
+        if (!reply.ok) return;
+        key = (await reply.json()).key;
+        if (!/^[a-f0-9]{48}$/.test(key)) return;
+    } catch { return; }
+    const client = crypto.randomUUID();
+    const headers = {"Content-Type": "application/json", "Authorization": `Bearer ${key}`};
+    const post = async (path, data) => {
+        const reply = await fetch(path, {method: "POST", headers, body: JSON.stringify({client, ...data})});
+        if (!reply.ok) throw new Error("本机 API 请求失败。");
+        return reply.json();
+    };
+    const copy = $("#copy-api");
+    copy.hidden = false;
+    copy.addEventListener("click", async () => {
+        const body = JSON.stringify({device: "stellar-l", title: "Weather", lines: ["25 C", "Humidity 48%"]});
+        await navigator.clipboard.writeText(`Invoke-RestMethod -Method Post -Uri '${location.origin}/api/push' -Headers @{Authorization='Bearer ${key}'} -ContentType 'application/json' -Body '${body}'`);
+        status("#api-status", "已复制示例。请保持控制台连接目标屏。");
+    });
+    let claiming = false;
+    let lastAvailable;
+    setInterval(async () => {
+        const available = !!characteristic && bridgeRevision >= 5 && targetState === "selected";
+        if (available !== lastAvailable) {
+            status("#api-status", available ? "可以接收本机 API 推送。" : "选用新版 2.9 寸目标屏后即可接收推送。");
+            lastAvailable = available;
+        }
+        if (!available || claiming || pending || uploading || clockBusy || bridgeBusy) return;
+        claiming = true;
+        try {
+            const {job} = await post("/api/claim", {});
+            if (!job) return;
+            let ok = false;
+            try {
+                const card = dataCard(job);
+                status("#api-status", card.layout === 9 ? "正在推送数据…" : "正在以黑白图像推送数据…");
+                ok = await upload(card);
+            } finally {
+                await post("/api/done", {id: job.id, ok});
+                status("#api-status", ok ? "目标屏已确认显示这条数据。" : "本次推送没有完成。", !ok);
+            }
+        } catch (error) {
+            status("#api-status", error.message, true);
+        } finally {
+            claiming = false;
+        }
+    }, 1000);
+}
+
 buttons();
+startLocalApi();

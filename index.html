@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stellar-L 无线控制台</title>
-  <link rel="stylesheet" href="style.css?v=8">
-  <script src="app.js?v=8" defer></script>
+  <link rel="stylesheet" href="style.css?v=12">
+  <script src="app.js?v=14" defer></script>
 </head>
 <body>
   <main>
@@ -34,13 +34,38 @@
         <button id="use-target" class="primary" disabled>选用此屏</button>
       </div>
       <div id="target-controls" class="actions target-controls">
-        <button data-op="1" disabled>同步电脑时间</button>
         <button data-op="2" data-page="0" disabled>时钟月历</button>
         <button data-op="2" data-page="7" data-r3 disabled>纯时钟</button>
         <button data-op="2" data-page="1" disabled>月历</button>
         <button data-op="2" data-page="2" disabled>图片日历</button>
       </div>
       <p id="target-help">先连接转发屏，再搜索并选用 2.9 寸屏。</p>
+    </section>
+    <section>
+      <h2>时钟与刷新</h2>
+      <dl>
+        <div><dt>相对电脑时间</dt><dd id="clock-offset">—</dd></div>
+        <div><dt>屏幕全刷间隔</dt><dd id="refresh-current">—</dd></div>
+        <div><dt>走时补偿</dt><dd id="rate-current">—</dd></div>
+        <div><dt>观测到的每日偏差</dt><dd id="daily-drift">—</dd></div>
+      </dl>
+      <div class="actions target-controls">
+        <button id="read-clock" disabled>检测时间偏差</button>
+        <button id="sync-clock" disabled>校时并开始观测</button>
+      </div>
+      <p id="clock-observation"></p>
+      <div class="image-options">
+        <label>定时全刷
+          <select id="refresh-interval">
+            <option value="30">30 分钟</option><option value="60" selected>1 小时</option>
+            <option value="120">2 小时</option><option value="180">3 小时</option>
+            <option value="240">4 小时</option><option value="360">6 小时</option>
+            <option value="480">8 小时</option><option value="720">12 小时</option><option value="1440">24 小时</option>
+          </select>
+        </label>
+        <button id="apply-refresh" disabled>保存全刷间隔</button>
+      </div>
+      <p id="clock-status" role="status">选用目标屏后自动校时，约 1 分钟后首次复测。偏差足够明确时保存走时补偿。</p>
     </section>
     <section id="image-section">
       <h2>传图到 2.9 寸</h2>
@@ -58,6 +83,11 @@
       <progress id="upload-progress" value="0" max="1" aria-label="传图进度" hidden></progress>
       <p id="upload-metrics" hidden></p>
       <p id="upload-status" role="status"></p>
+    </section>
+    <section id="api-section">
+      <h2>API 数据推送</h2>
+      <p id="api-status" role="status">使用本机控制台启动 API，再连接并选用目标屏。</p>
+      <button id="copy-api" class="target-controls" hidden>复制 PowerShell 示例</button>
     </section>
     <section>
       <h2>回执</h2>
