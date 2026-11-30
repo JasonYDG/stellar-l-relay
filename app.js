@@ -7,7 +7,7 @@ const EPOCH = Date.UTC(2000, 0, 1);
 const PAGES = ["时钟月历", "月历", "图片日历", "自定义图片", "自定义页面", "自定义页面", "自定义图片日历", "纯时钟", "", "API 数据"];
 const IMAGE_START = 5, IMAGE_DATA = 6, IMAGE_END = 7, IMAGE_ABORT = 8;
 const CLOCK_CONFIG = 9, RATE_FLAG = 65536, RATE_NOMINAL = 31250, RATE_LIMIT = 1024;
-const OBSERVE_MS = 60000;
+const OBSERVE_MS = 60 * 60 * 1000;
 const imageCommand = op => op >= IMAGE_START && op <= IMAGE_ABORT;
 const GALLERY = [
     {id: "mist-ridge", title: "云岫"},
@@ -471,7 +471,7 @@ async function initializeClock() {
     const prior = profile.observation;
     if (prior && prior.period === current.period && Date.now() >= prior.at &&
         Date.now() - prior.at <= 604800000) {
-        saveObservation({...prior, nextAt: Math.min(prior.nextAt, Date.now() + OBSERVE_MS)});
+        saveObservation({...prior, nextAt: Math.max(prior.nextAt, prior.at + OBSERVE_MS)});
         status("#clock-status", "已接续上次的观测，期间保留屏幕原来的走时。");
         return;
     }
