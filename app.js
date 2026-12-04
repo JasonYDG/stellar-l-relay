@@ -11,6 +11,7 @@ const DISCOVER = 10, FLEET = 0x10, ADDRESSED = 0x20;
 const OBSERVE_OPTIONS = [5, 10, 30, 60];
 const DEFAULT_OBSERVE_MINUTES = 60;
 const MINUTE_MS = 60000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
 const imageCommand = op => op >= IMAGE_START && op <= IMAGE_ABORT;
 const GALLERY = [
     {id: "mist-ridge", title: "云岫"},
@@ -133,8 +134,8 @@ function buttons() {
     }
     const selected = targetState === "selected";
     const remaining = observation ? Math.max(0, Math.ceil((observation.nextAt - Date.now()) / 1000)) : 0;
-    $("#read-clock").disabled = !ready || !selected || remaining > 0;
-    $("#read-clock").textContent = observation ? "复测并保存" : "检测时间偏差";
+    $("#read-clock").disabled = !ready || !selected || (remaining > 0 && !observation?.review);
+    $("#read-clock").textContent = observation && !remaining ? "复测并保存" : "检测时间偏差";
     $("#sync-clock").disabled = !ready || !selected;
     $("#sync-clock").textContent = observation ? "重新校时并观测" :
         clockInfo?.supportsStorage ? "校时并开始观测" : "同步电脑时间";
@@ -336,7 +337,11 @@ function apiDevice(id = activeTarget) {
 
 function showTargetStatus(page, seconds) {
     $("#page").textContent = PAGES[page] ?? "其它页面 " + page;
-    $("#clock").textContent = new Date(EPOCH + seconds * 1000).toISOString().slice(0, 19).replace("T", " ");
+    $("#clock").textContent = screenTime(seconds);
+}
+
+function screenTime(seconds) {
+    return new Date(EPOCH + seconds * 1000).toISOString().slice(0, 19).replace("T", " ");
 }
 
 function notified(event) {
@@ -657,7 +662,7 @@ async function measureClock(label = "正在读取屏幕时间") {
     const at = sample.started + sample.rtt / 2;
     const step = precise ? 1 / 16 : 1;
     return {
-        at, mono: sample.mono + sample.rtt / 2, origin: performance.timeOrigin,
+        seconds: sample.seconds, at, mono: sample.mono + sample.rtt / 2, origin: performance.timeOrigin,
         zone: new Date(at).getTimezoneOffset(),
         offset: sample.seconds + (precise ? sample.phase * step : 0) + step / 2 - localSeconds(at),
         error: step / 2 + sample.rtt / 2000, rtt: sample.rtt
@@ -669,6 +674,12 @@ function displayOffset(sample) {
     const magnitude = Math.abs(offset);
     $("#clock-offset").textContent = offset === 0 ? "约 0 秒" :
         `${offset > 0 ? "快" : "慢"} ${magnitude >= 60 ? Math.floor(magnitude / 60) + " 分 " : ""}${magnitude % 60} 秒`;
+}
+
+function logClockReading(sample) {
+    displayOffset(sample);
+    show(`屏幕读回 ${screenTime(sample.seconds)}，相对电脑${$("#clock-offset").textContent}（±${sample.error.toFixed(1)} 秒）。`,
+        false, "#clock-status");
 }
 
 async function clockConfig(argument = 0) {
@@ -741,6 +752,10 @@ async function beginObservation() {
     status("#clock-status", `已校时并记录起点，最快回执 ${(sample.rtt / 1000).toFixed(1)} 秒。到时自动复测，偏差明确后才写入补偿。`);
 }
 
+function startRateReview(sample) {
+    saveObservation({...sample, period: clockInfo.period, review: true, nextAt: sample.at + DAY_MS});
+}
+
 async function initializeClock(statusChecked = false) {
     if (!statusChecked) await clockStatus();
     const profile = loadProfile();
@@ -754,21 +769,26 @@ async function initializeClock(statusChecked = false) {
     observationMinutes = OBSERVE_OPTIONS.includes(profile.observationMinutes) ?
         profile.observationMinutes : DEFAULT_OBSERVE_MINUTES;
     $("#observe-minutes").value = String(observationMinutes);
+    let sample = await measureClock();
+    logClockReading(sample);
     const prior = profile.observation;
     if (prior && prior.period === current.period && Date.now() >= prior.at &&
         Date.now() - prior.at <= 604800000) {
-        const earliest = prior.at + observationMinutes * MINUTE_MS;
+        const earliest = prior.at + (prior.review ? DAY_MS : observationMinutes * MINUTE_MS);
         saveObservation({...prior, nextAt: Math.max(prior.nextAt || earliest, earliest)});
         status("#clock-status", "已接续上次的观测，期间保留屏幕原来的走时。");
-        return;
+        return finishObservation(sample);
     }
+    saveObservation(null);
     if (current.stored) {
-        saveObservation(null);
         displayDailyDrift(profile.days);
-        const sample = await measureClock();
-        displayOffset(sample);
-        if (Math.abs(sample.offset) > 2 + sample.error) await syncAndReadBack();
-        status("#clock-status", "已读回屏幕保存的走时补偿。");
+        if (Math.abs(sample.offset) > 2 + sample.error) sample = await syncAndReadBack();
+        if (profile.days === null) {
+            status("#clock-status", "已读回手动补偿。");
+        } else {
+            startRateReview(sample);
+            status("#clock-status", "已读回走时补偿。24 小时后可用同一浏览器复核离线偏差。");
+        }
     } else {
         await beginObservation();
     }
@@ -785,24 +805,30 @@ async function syncAndReadBack() {
     return sample;
 }
 
-async function finishObservation() {
+async function finishObservation(sample) {
     const baseline = observation;
-    const sample = await measureClock("正在复测时钟偏差");
-    displayOffset(sample);
+    if (!sample) {
+        sample = await measureClock("正在复测时钟偏差");
+        logClockReading(sample);
+    }
     const elapsed = (sample.at - baseline.at) / 1000;
     const pcJump = sample.origin === baseline.origin && Math.abs(elapsed - (sample.mono - baseline.mono) / 1000) > 1;
     const change = sample.offset - baseline.offset;
     const uncertainty = sample.error + baseline.error;
     if (pcJump || sample.zone !== baseline.zone || elapsed < 0 || Math.abs(change) > elapsed * 0.073 + 2 + uncertainty) {
         saveObservation(null);
-        throw new Error("观测期间时间发生了跳变。请重新校时并开始观测。");
+        show("观测期间日期、时区或参考时间发生跳变，保留原走时补偿并重新校时。", false, "#clock-status");
+        return beginObservation();
     }
-    if (elapsed < observationMinutes * 60) return;
+    const interval = baseline.review ? DAY_MS : observationMinutes * MINUTE_MS;
+    if (sample.at < baseline.nextAt || elapsed * 1000 < interval) return;
     const perDay = change * 86400 / elapsed;
     displayDailyDrift(perDay);
-    if (Math.abs(change) <= uncertainty) {
-        saveObservation({...baseline, nextAt: Date.now() + observationMinutes * MINUTE_MS});
-        status("#clock-status", `本次偏差接近测量误差，继续观测 ${observationMinutes} 分钟后再测。`);
+    // A period step is about 32 ppm. Only write when rounding still changes
+    // the period after allowing for the uncertainty of both radio readings.
+    if (Math.abs(change) <= uncertainty + elapsed / (2 * baseline.period)) {
+        saveObservation({...baseline, nextAt: Date.now() + interval});
+        status("#clock-status", "在本次测量精度内无需调整走时补偿，已延长观测。");
         return;
     }
     const info = await clockConfig();
@@ -829,11 +855,13 @@ async function saveClockRate(period, days) {
     saveProfile({days});
     displayDailyDrift(days);
     try {
-        await syncAndReadBack();
+        const sample = await syncAndReadBack();
+        if (days !== null) startRateReview(sample);
     } catch (error) {
         throw new Error(`补偿已写入并读回。${error.message}`);
     }
-    status("#clock-status", "已保存到屏幕并重新校时。屏幕断开网页后继续按此速率走时。");
+    status("#clock-status", days === null ? "已保存手动补偿并重新校时。" :
+        "已保存补偿并重新校时。24 小时后连回此屏可复核离线走时。");
 }
 
 $("#observe-minutes").addEventListener("change", () => {
@@ -843,7 +871,7 @@ $("#observe-minutes").addEventListener("change", () => {
     const previous = observationMinutes;
     observationMinutes = minutes;
     saveProfile({observationMinutes});
-    if (observation) {
+    if (observation && !observation.review) {
         saveObservation({...observation, nextAt: observation.nextAt + (minutes - previous) * MINUTE_MS});
     }
     status("#clock-status", `已保存 ${minutes} 分钟观测时长。`);
@@ -870,7 +898,7 @@ $("#manual-rate-form").addEventListener("submit", event => {
 });
 
 $("#read-clock").addEventListener("click", () => runClock("#read-clock", async () => {
-    if (observation) return finishObservation();
+    if (observation && Date.now() >= observation.nextAt) return finishObservation();
     const sample = await measureClock();
     displayOffset(sample);
     status("#clock-status", `测量误差约 ±${Math.ceil(sample.error * 10) / 10} 秒。`);
