@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stellar-L 无线控制台</title>
   <link rel="stylesheet" href="style.css?v=20">
-  <script src="app.js?v=21" defer></script>
+  <script src="bridge-link.js?v=22" defer></script>
+  <script src="app.js?v=22" defer></script>
 </head>
 <body>
   <main>
@@ -14,13 +15,13 @@
     <section>
       <h2>4.2 寸转发屏</h2>
       <div class="actions">
-        <button id="scan-bridge" class="primary">扫描蓝牙设备</button>
-        <button id="connect" disabled>连接所选设备</button>
-        <button id="check-bridge" disabled>检查蓝牙</button>
-        <button id="disconnect" disabled>断开</button>
+        <button id="connect" class="primary" hidden>重新连接转发屏</button>
+        <button id="scan-bridge" class="primary">选择并连接转发屏</button>
+        <button id="check-bridge" hidden>检查蓝牙</button>
+        <button id="disconnect" hidden>断开连接</button>
       </div>
       <p id="device" class="device-name" hidden></p>
-      <p id="bridge-status" role="status">扫描后，在浏览器列表里选择 E42-Relay 设备。</p>
+      <p id="bridge-status" role="status">在浏览器列表选中 E42-Relay 后，控制台会自动连接。</p>
     </section>
     <section>
       <div class="screen-heading">

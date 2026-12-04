@@ -1,7 +1,5 @@
 "use strict";
 
-const SERVICE = "eccb3c47-dafc-3296-ba96-605efd44e4ac";
-const CONTROL = "6bc61b23-f80f-3979-b2b1-a6f823bc8064";
 const RELEASE_LINK = Uint8Array.of(0xf3, 0x42, 1);
 const EPOCH = Date.UTC(2000, 0, 1);
 const PAGES = ["时钟月历", "月历", "图片日历", "自定义图片", "自定义页面", "自定义页面", "自定义图片日历", "纯时钟", "", "API 数据"];
@@ -57,6 +55,7 @@ let device, characteristic, pending;
 let relayReady = false;
 let bridgeRevision = 0;
 let bridgeBusy = false;
+let bridgeOpening;
 let targetState = "missing";
 const targets = new Map();
 const foundTargets = new Set();
@@ -114,11 +113,16 @@ function showObservationProgress(now) {
 }
 
 function buttons() {
-    $("#scan-bridge").disabled = bridgeBusy || !!characteristic;
+    $("#scan-bridge").hidden = !!characteristic;
+    $("#scan-bridge").disabled = bridgeBusy;
+    $("#scan-bridge").textContent = device ? "选择其他转发屏" : "选择并连接转发屏";
     $("#scan-bridge").classList.toggle("primary", !device);
-    $("#connect").disabled = bridgeBusy || !device || !!characteristic;
-    $("#connect").classList.toggle("primary", !!device && !characteristic);
-    $("#disconnect").disabled = !characteristic || bridgeBusy;
+    $("#connect").hidden = !device || !!characteristic;
+    $("#connect").disabled = bridgeBusy;
+    $("#disconnect").hidden = !characteristic && !bridgeOpening;
+    $("#disconnect").disabled = (bridgeBusy && !bridgeOpening) || !!bridgeOpening?.signal.aborted;
+    $("#disconnect").textContent = bridgeOpening ? "取消连接" : "断开连接";
+    $("#check-bridge").hidden = !characteristic;
     $("#check-bridge").disabled = !characteristic || bridgeBusy || !!pending || uploading || clockBusy;
     const ready = relayReady && !bridgeBusy && !pending && !uploading && !clockBusy && targetState !== "checking";
     $("#scan-target").disabled = !ready;
@@ -402,12 +406,13 @@ function notified(event) {
     else complete("2.9 寸拒绝命令，状态 " + bytes[11] + "。", true);
 }
 
-async function checkBridge(control) {
-    const config = await control.readValue();
-    if (characteristic !== control) return;
+function validateBridgeConfig(config) {
     if (config.byteLength !== 15 || ![2, 5].includes(config.getUint8(7))) {
-        throw new Error("4.2 寸返回了未知型号。");
+        throw new Error("设备已连接，但转发固件型号无法识别。请核对 4.2 寸固件。");
     }
+}
+
+function applyBridgeConfig(config) {
     const wasAddressed = bridgeRevision >= 6;
     bridgeRevision = config.getUint8(13);
     relayReady = bridgeRevision >= 2 && bridgeRevision <= 7;
@@ -433,8 +438,7 @@ async function checkBridge(control) {
         "4.2 寸蓝牙已连接。请安装支持转发的固件。", !relayReady, "#bridge-status");
 }
 
-function disconnected(event) {
-    if (event.target !== device) return;
+function clearBridge() {
     characteristic?.removeEventListener("characteristicvaluechanged", notified);
     characteristic = null;
     relayReady = false;
@@ -443,76 +447,92 @@ function disconnected(event) {
     foundTargets.clear();
     scanFinished = false;
     renderTargets();
-    show("蓝牙已断开。可重新连接所选设备。", false, "#bridge-status");
-    complete("连接 4.2 寸后即可搜索。", true);
+    complete(pending ? "蓝牙连接已断开，本次操作未确认。" : "", true);
+    status("#message", "连接 4.2 寸后即可搜索。");
 }
 
-$("#scan-bridge").addEventListener("click", async () => {
+function disconnected(event) {
+    if (event.target !== device || device.gatt.connected || !characteristic) return;
+    clearBridge();
+    if (!bridgeBusy) openBridge({reconnecting: true});
+}
+
+function selectBridge(selected) {
+    device?.removeEventListener("gattserverdisconnected", disconnected);
+    device = selected;
+    device.addEventListener("gattserverdisconnected", disconnected);
+    $("#device").textContent = device.name || "OM6626";
+    $("#device").hidden = false;
+}
+
+async function openBridge({choose = false, reconnecting = false} = {}) {
+    if (bridgeBusy || characteristic || (!choose && !device)) return;
+    if (typeof StellarBridge === "undefined") {
+        show("蓝牙连接没有加载，请刷新控制台。", true, "#bridge-status");
+        return;
+    }
     if (!navigator.bluetooth || !isSecureContext) {
-        show("请在支持网页蓝牙的 Chrome 或 Edge 中打开本机地址。", true, "#bridge-status");
+        show("请用支持网页蓝牙的 Chrome 或 Edge 打开 HTTPS 或本机控制台，再刷新页面。", true, "#bridge-status");
         return;
     }
     bridgeBusy = true;
     buttons();
-    status("#bridge-status", "正在扫描。请在浏览器列表里选择设备。");
     try {
-        const selected = await navigator.bluetooth.requestDevice({
-            filters: [{namePrefix: "E42-Relay-"}], optionalServices: [SERVICE],
-        });
-        device?.removeEventListener("gattserverdisconnected", disconnected);
-        device = selected;
-        device.addEventListener("gattserverdisconnected", disconnected);
-        $("#device").textContent = device.name || "OM6626";
-        $("#device").hidden = false;
-        show("已选择设备。点击「连接所选设备」。", false, "#bridge-status");
-    } catch (error) {
-        if (error.name === "NotFoundError") status("#bridge-status", "已退出扫描。可再次扫描蓝牙设备。");
-        else show(error.message, true, "#bridge-status");
-    } finally {
-        bridgeBusy = false;
+        if (choose) {
+            status("#bridge-status", "请在浏览器列表选择 E42-Relay 转发屏。");
+            selectBridge(await StellarBridge.choose(navigator.bluetooth));
+        }
+        bridgeOpening = new AbortController();
         buttons();
-    }
-});
-
-$("#connect").addEventListener("click", async () => {
-    if (!device || bridgeBusy || characteristic) return;
-    bridgeBusy = true;
-    buttons();
-    status("#bridge-status", "正在连接所选设备…");
-    try {
-        const gatt = await device.gatt.connect();
-        const service = await gatt.getPrimaryService(SERVICE);
-        const control = await service.getCharacteristic(CONTROL);
-        await control.startNotifications();
-        if (!device.gatt.connected) throw new Error("4.2 寸连接已断开。");
+        const prefix = reconnecting ? "蓝牙断线，正在恢复。 " : "";
+        const {control, config} = await StellarBridge.open(device, bridgeOpening.signal,
+            stage => status("#bridge-status", prefix + stage));
+        validateBridgeConfig(config);
         characteristic = control;
         control.addEventListener("characteristicvaluechanged", notified);
-        await checkBridge(control);
+        applyBridgeConfig(config);
     } catch (error) {
-        if (device.gatt.connected) device.gatt.disconnect();
-        show(error.message, true, "#bridge-status");
+        if (!bridgeOpening && error.name === "NotFoundError") {
+            status("#bridge-status", device ? "已退出选择。可重新连接原设备。" : "已退出选择。可再次搜索转发屏。");
+        } else if (bridgeOpening?.signal.aborted) {
+            status("#bridge-status", "已取消连接。");
+        } else {
+            if (characteristic) clearBridge();
+            if (bridgeOpening && device.gatt.connected) device.gatt.disconnect();
+            show(StellarBridge.errorMessage(error), true, "#bridge-status");
+        }
     } finally {
+        bridgeOpening = undefined;
         bridgeBusy = false;
         buttons();
     }
-});
+}
+
+$("#scan-bridge").addEventListener("click", () => openBridge({choose: true}));
+$("#connect").addEventListener("click", () => openBridge());
 
 $("#disconnect").addEventListener("click", async () => {
+    if (bridgeOpening) {
+        bridgeOpening.abort();
+        status("#bridge-status", "正在取消连接…");
+        buttons();
+        return;
+    }
     if (!characteristic || bridgeBusy) return;
     const selected = device;
     const control = characteristic;
+    const release = bridgeRevision >= 5 && !pending && !uploading && !clockBusy;
     bridgeBusy = true;
-    buttons();
+    clearBridge();
     status("#bridge-status", "正在释放 4.2 寸蓝牙连接…");
     let disconnectListener, timeout;
     try {
-        if (bridgeRevision >= 5) {
+        if (release && selected.gatt.connected) {
             await new Promise(resolve => {
                 disconnectListener = resolve;
                 selected.addEventListener("gattserverdisconnected", disconnectListener, {once: true});
                 timeout = setTimeout(resolve, 1200);
-                Promise.resolve().then(() => control.writeValueWithResponse ?
-                    control.writeValueWithResponse(RELEASE_LINK) : control.writeValue(RELEASE_LINK)).catch(resolve);
+                Promise.resolve().then(() => StellarBridge.write(control, RELEASE_LINK)).catch(resolve);
             });
         }
     } finally {
@@ -520,27 +540,31 @@ $("#disconnect").addEventListener("click", async () => {
         if (disconnectListener) selected.removeEventListener("gattserverdisconnected", disconnectListener);
         if (selected.gatt.connected) selected.gatt.disconnect();
         bridgeBusy = false;
+        status("#bridge-status", "连接已断开。");
         buttons();
     }
 });
 $("#check-bridge").addEventListener("click", async () => {
-    if (!characteristic || bridgeBusy || pending) return;
+    if (!characteristic || bridgeBusy || pending || uploading || clockBusy) return;
+    const control = characteristic;
     bridgeBusy = true;
     buttons();
+    let reconnect = false;
     try {
-        await checkBridge(characteristic);
+        const config = await control.readValue();
+        if (characteristic !== control) throw new DOMException("Bluetooth disconnected during verification", "NetworkError");
+        validateBridgeConfig(config);
+        applyBridgeConfig(config);
     } catch (error) {
-        relayReady = false;
-        clearTarget();
-        foundTargets.clear();
-        scanFinished = false;
-        renderTargets();
-        show(error.message, true, "#bridge-status");
-        status("#message", "请先检查 4.2 寸蓝牙连接。");
+        reconnect = !device.gatt.connected || StellarBridge.isTransient(error);
+        clearBridge();
+        if (device.gatt.connected) device.gatt.disconnect();
+        show(StellarBridge.errorMessage(error), true, "#bridge-status");
     } finally {
         bridgeBusy = false;
         buttons();
     }
+    if (reconnect) openBridge({reconnecting: true});
 });
 
 function send(op, argument, message, {token, pixels, confirm, statusOnly, onReply, target = activeTarget} = {}) {
@@ -561,8 +585,8 @@ function send(op, argument, message, {token, pixels, confirm, statusOnly, onRepl
         buttons();
         if (message) show(message, false, imageCommand(op) ? "#upload-status" : "#message", target);
         const control = characteristic;
-        Promise.resolve().then(() => control.writeValueWithResponse ? control.writeValueWithResponse(packet) : control.writeValue(packet)).catch(error => {
-            if (pending?.token === token) complete(error.message, true);
+        Promise.resolve().then(() => StellarBridge.write(control, packet)).catch(error => {
+            if (pending?.token === token) complete(StellarBridge.errorMessage(error), true);
         });
     });
 }
@@ -1199,4 +1223,14 @@ async function startLocalApi() {
 try { restoreTargets(localStorage.getItem(LAST_RELAY) || ""); }
 catch { storageUnavailable = true; }
 buttons();
+if (directoryBridge && isSecureContext && navigator.bluetooth?.getDevices) {
+    const saved = directoryBridge.replace(/:fleet$/, "");
+    navigator.bluetooth.getDevices().then(devices => {
+        const selected = devices.find(entry => (entry.id || entry.name) === saved);
+        if (!selected || device || bridgeBusy) return;
+        selectBridge(selected);
+        status("#bridge-status", "可重新连接上次使用的转发屏。");
+        buttons();
+    }).catch(() => { /* The device picker is available when saved access is unavailable. */ });
+}
 startLocalApi();
