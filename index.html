@@ -6,7 +6,7 @@
   <title>Stellar-L 无线控制台</title>
   <link rel="stylesheet" href="style.css?v=20">
   <script src="bridge-link.js?v=22" defer></script>
-  <script src="app.js?v=22" defer></script>
+  <script src="app.js?v=26" defer></script>
 </head>
 <body>
   <main>
@@ -65,6 +65,7 @@
       <h2>时钟与刷新</h2>
       <dl>
         <div><dt>相对电脑时间</dt><dd id="clock-offset">—</dd></div>
+        <div><dt>运行电压</dt><dd id="screen-health">—</dd></div>
         <div><dt>屏幕全刷间隔</dt><dd id="refresh-current">—</dd></div>
         <div><dt>走时补偿</dt><dd id="rate-current">—</dd></div>
         <div><dt>观测到的每日偏差</dt><dd id="daily-drift">—</dd></div>
@@ -93,7 +94,7 @@
         <button id="apply-rate" type="submit" disabled>写入补偿并校时</button>
       </form>
       <p id="manual-rate-help" class="clock-help">时钟偏快填正数，偏慢填负数。填 0 可恢复默认速率。</p>
-      <div class="image-options">
+      <div id="legacy-refresh" class="image-options">
         <label>定时全刷
           <select id="refresh-interval">
             <option value="30">30 分钟</option><option value="60" selected>1 小时</option>
