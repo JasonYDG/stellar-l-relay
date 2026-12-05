@@ -8,6 +8,8 @@ const CLOCK_CONFIG = 9, RATE_FLAG = 65536, RATE_NOMINAL = 31250, RATE_LIMIT = 10
 const SCREEN_HEALTH = 1000;
 const SHIFT_FIRST = 1024, SHIFT_ZERO = 1232, SHIFT_END = 1440;
 const SYNC_BOUND = 0.75;
+const BLE_WRITE_TIMEOUT_MS = 8000;
+class ClockPrecisionWarning extends Error {}
 const DISCOVER = 10, FLEET = 0x10, ADDRESSED = 0x20;
 const OBSERVE_OPTIONS = [5, 10, 30, 60];
 const DEFAULT_OBSERVE_MINUTES = 60;
@@ -77,8 +79,10 @@ let imagePreparation = 0;
 let selectedArtwork;
 
 function status(selector, message, error = false) {
-    $(selector).textContent = message;
-    $(selector).classList.toggle("error", error);
+    const element = $(selector);
+    element.textContent = message;
+    element.classList.toggle("error", error === true);
+    element.classList.toggle("warning", error === "warning");
 }
 
 function show(message, error = false, selector = "#message", targetId = activeTarget) {
@@ -276,16 +280,32 @@ function clearClockDetails() {
     $("#manual-rate").value = "";
     clockInfo = observation = undefined;
     retryObservationAt = 0;
+    status("#clock-status", "选用目标屏后即可校准。观测越久，估算越精确。");
 }
 
 function complete(message, error = false) {
+    if (pending?.writing) {
+        clearTimeout(pending.timer);
+        pending.outcome = {message, error};
+        return;
+    }
+    finishCommand(message, error);
+}
+
+function finishCommand(message, error = false) {
     const job = pending;
-    if (job) clearTimeout(job.timer);
+    if (job) {
+        clearTimeout(job.timer);
+        clearTimeout(job.writeTimer);
+    }
     pending = null;
-    if (message) show(message, error, imageCommand(job?.op) ? "#upload-status" :
-        job?.statusOnly || job?.op === CLOCK_CONFIG ? "#clock-status" : "#message", job?.target);
-    buttons();
-    job?.resolve(!error);
+    try {
+        if (message) show(message, error, imageCommand(job?.op) ? "#upload-status" :
+            job?.statusOnly || job?.op === CLOCK_CONFIG ? "#clock-status" : "#message", job?.target);
+        buttons();
+    } finally {
+        job?.resolve(!error);
+    }
 }
 
 function replyTimedOut() {
@@ -295,7 +315,7 @@ function replyTimedOut() {
         finishSearch(true);
         return;
     }
-    const canConfirm = !job.statusOnly && targetState === "selected" && (job.op === 1 || job.op === 2);
+    const canConfirm = !job.writing && !job.statusOnly && targetState === "selected" && (job.op === 1 || job.op === 2);
     complete(job.confirm ? "读回目标状态超时，仍无法确认操作结果。" :
         job.op === 0 && !job.statusOnly ? "搜索超时，未收到 2.9 寸回执。" :
         "未收到 2.9 寸的完成回执，结果待确认。", true);
@@ -353,7 +373,7 @@ function screenTime(seconds) {
 
 function notified(event) {
     const raw = event.target.value;
-    if (event.target !== characteristic || !pending || raw.byteLength !== pending.length) return;
+    if (event.target !== characteristic || !pending || pending.outcome || raw.byteLength !== pending.length) return;
     const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
     if (bytes[0] !== 0x72 || bytes[1] !== 1 || raw.getUint16(bytes.length - 2, true) !== frameChecksum(bytes) ||
         raw.getUint32(3, true) !== pending.token || (bytes[2] & 0x3f) !== pending.wireOp) return;
@@ -455,7 +475,7 @@ function applyBridgeConfig(config) {
         "4.2 寸蓝牙已连接。请安装支持转发的固件。", !relayReady, "#bridge-status");
 }
 
-function clearBridge() {
+function clearBridge(message = "蓝牙连接已断开，本次操作未确认。") {
     characteristic?.removeEventListener("characteristicvaluechanged", notified);
     characteristic = null;
     relayReady = false;
@@ -464,7 +484,7 @@ function clearBridge() {
     foundTargets.clear();
     scanFinished = false;
     renderTargets();
-    complete(pending ? "蓝牙连接已断开，本次操作未确认。" : "", true);
+    finishCommand(pending ? message : "", true);
     status("#message", "连接 4.2 寸后即可搜索。");
 }
 
@@ -598,13 +618,28 @@ function send(op, argument, message, {token, pixels, confirm, statusOnly, onRepl
     const packet = requestPacket(wireOp, token, argument, pixels, target);
     return new Promise(resolve => {
         const timer = setTimeout(replyTimedOut, op === IMAGE_DATA ? 7000 : fleet && op === DISCOVER ? 74000 : 60000);
-        pending = {op, wireOp, token, timer, resolve, argument, target, length: packet.length,
-            sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply};
+        const job = pending = {op, wireOp, token, timer, resolve, argument, target, length: packet.length,
+            sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply, writing: true};
         buttons();
         if (message) show(message, false, imageCommand(op) ? "#upload-status" : "#message", target);
         const control = characteristic;
-        Promise.resolve().then(() => StellarBridge.write(control, packet)).catch(error => {
-            if (pending?.token === token) complete(StellarBridge.errorMessage(error), true);
+        const recoverWrite = () => {
+            if (pending !== job) return;
+            clearBridge("蓝牙写入未确认。正在重新连接转发屏。");
+            if (device.gatt.connected) device.gatt.disconnect();
+            openBridge({reconnecting: true});
+        };
+        job.writeTimer = setTimeout(recoverWrite, BLE_WRITE_TIMEOUT_MS);
+        // A radio notification can arrive before the browser resolves the ATT write.
+        Promise.resolve().then(() => pending === job && StellarBridge.write(control, packet)).then(() => {
+            if (pending !== job) return;
+            clearTimeout(job.writeTimer);
+            job.writing = false;
+            if (job.outcome) finishCommand(job.outcome.message, job.outcome.error);
+        }, error => {
+            if (pending !== job) return;
+            if (StellarBridge.isTransient(error)) recoverWrite();
+            else finishCommand(StellarBridge.errorMessage(error), true);
         });
     });
 }
@@ -787,13 +822,13 @@ async function runClock(button, work) {
     if (clockBusy || pending || uploading || bridgeBusy || targetState !== "selected" ||
         !characteristic || (button && $(button).disabled)) return;
     clockBusy = true;
-    showClockProgress("正在与 2.9 寸屏通信，等待回执…");
-    buttons();
-    status("#clock-status", "正在读取 2.9 寸屏…");
     try {
+        showClockProgress("正在与 2.9 寸屏通信，等待回执…");
+        buttons();
+        status("#clock-status", "正在读取 2.9 寸屏…");
         await work();
     } catch (error) {
-        status("#clock-status", error.message, true);
+        status("#clock-status", error.message, error instanceof ClockPrecisionWarning ? "warning" : true);
         if (observation) retryObservationAt = Date.now() + observationMinutes * MINUTE_MS;
     } finally {
         clockBusy = false;
@@ -886,7 +921,7 @@ async function syncAndReadBack() {
     }
     displayOffset(sample);
     if (Math.abs(sample.offset) + sample.error > SYNC_BOUND)
-        throw new Error(`本次无法验证校时误差在 ${SYNC_BOUND} 秒内，测量不确定度 ±${sample.error.toFixed(2)} 秒。`);
+        throw new ClockPrecisionWarning(`校时精度暂未确认在 ${SYNC_BOUND} 秒内（测量不确定度 ±${sample.error.toFixed(2)} 秒）。可继续读时、切页或传图。`);
     return sample;
 }
 
@@ -943,6 +978,10 @@ async function saveClockRate(period, days) {
         const sample = await syncAndReadBack();
         if (days !== null) startRateReview(sample);
     } catch (error) {
+        if (error instanceof ClockPrecisionWarning) {
+            status("#clock-status", `补偿已写入并读回。${error.message}`, "warning");
+            return;
+        }
         throw new Error(`补偿已写入并读回。${error.message}`);
     }
     status("#clock-status", days === null ? "已保存手动补偿并重新校时。" :

@@ -52,3 +52,4 @@ ol { margin: 0; padding: 0; list-style: none; }
 li { padding: 6px 0; border-bottom: 1px solid #efebe1; }
 li:last-child { border: 0; }
 .error, #bridge-status.error, #message.error, #upload-status.error { color: #9b3928; }
+#clock-status.warning { color: #765016; }
