@@ -6,7 +6,7 @@
   <title>Stellar-L 无线控制台</title>
   <link rel="stylesheet" href="style.css?v=27">
   <script src="bridge-link.js?v=22" defer></script>
-  <script src="app.js?v=27" defer></script>
+  <script src="app.js?v=28" defer></script>
 </head>
 <body>
   <main>
@@ -96,7 +96,7 @@
       <p id="manual-rate-help" class="clock-help">时钟偏快填正数，偏慢填负数。填 0 可恢复默认速率。</p>
       <div id="legacy-refresh" class="image-options">
         <label>定时全刷
-          <select id="refresh-interval">
+          <select id="refresh-interval" aria-describedby="refresh-power-help">
             <option value="30">30 分钟</option><option value="60" selected>1 小时</option>
             <option value="120">2 小时</option><option value="180">3 小时</option>
             <option value="240">4 小时</option><option value="360">6 小时</option>
@@ -105,6 +105,7 @@
         </label>
         <button id="apply-refresh" disabled>保存全刷间隔</button>
       </div>
+      <p id="refresh-power-help" class="clock-help" hidden>全刷越频繁，耗电越多。网页关闭后，设备仍会按所选间隔运行。手动切页会立即刷新。</p>
       <p id="clock-status" role="status">选用目标屏后即可校准。观测越久，估算越精确。</p>
     </section>
     <section id="image-section">

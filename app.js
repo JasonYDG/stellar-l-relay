@@ -12,6 +12,7 @@ const BLE_WRITE_TIMEOUT_MS = 8000;
 class ClockPrecisionWarning extends Error {}
 const DISCOVER = 10, FLEET = 0x10, ADDRESSED = 0x20;
 const OBSERVE_OPTIONS = [5, 10, 30, 60];
+const REFRESH_SCHEDULES = new Map([[1440, "每天（设备午夜）"], [180, "每 3 小时（设备整点）"]]);
 const DEFAULT_OBSERVE_MINUTES = 60;
 const MINUTE_MS = 60000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
@@ -157,6 +158,7 @@ function buttons() {
     $("#apply-rate").disabled = !rateReady;
     if (!clockBusy) showObservationProgress(Date.now());
     $("#legacy-refresh").hidden = !!clockInfo?.hourlyOnly;
+    $("#refresh-power-help").hidden = !clockInfo?.scheduledRefresh;
     $("#apply-refresh").disabled = !ready || !selected || bridgeRevision < 5 || !!clockInfo?.hourlyOnly;
     $("#refresh-interval").disabled = $("#apply-refresh").disabled;
     const imageReady = selected && bridgeRevision >= 3;
@@ -412,7 +414,7 @@ function notified(event) {
         if (bytes[11] === 1) pending.onReply?.({
             period: seconds >>> 16 & 0x7fff, minutes: seconds & 0x7fff,
             supportsStorage: !!(seconds & 0x80000000), stored: !!(seconds & 0x8000),
-            hourlyOnly: !!(bytes[12] & 0x80)
+            hourlyOnly: !!(bytes[12] & 0x80), scheduledRefresh: !!(bytes[12] & 0x40)
         });
         complete(bytes[11] === 1 ? "" : "屏幕未接受时钟设置。", bytes[11] !== 1);
         return;
@@ -768,7 +770,14 @@ async function clockConfig(argument = 0) {
         throw new Error("无法读取或应用设置。请确认两块屏都已更新。");
     const select = $("#refresh-interval");
     const entry = Array.from(select.options).find(option => Number(option.value) === response.minutes);
-    if (!entry || !response.period) throw new Error("屏幕返回的时钟设置无效。");
+    if (!entry || !response.period || (response.scheduledRefresh && !REFRESH_SCHEDULES.has(response.minutes)))
+        throw new Error("屏幕返回的时钟设置无效。");
+    for (const option of select.options) {
+        const minutes = Number(option.value);
+        const label = REFRESH_SCHEDULES.get(minutes);
+        option.hidden = option.disabled = response.scheduledRefresh && !label;
+        if (label) option.text = response.scheduledRefresh ? label : (minutes === 180 ? "3 小时" : "24 小时");
+    }
     select.value = entry.value;
     $("#refresh-current").textContent = response.hourlyOnly ? "定时全刷在设备整点" : entry.text;
     const ppm = Math.round((response.period / RATE_NOMINAL - 1) * 1000000);
@@ -850,8 +859,10 @@ async function initializeClock(statusChecked = false) {
     if (!statusChecked) await clockStatus();
     const profile = loadProfile();
     let current = await clockConfig();
-    if (!current.hourlyOnly && profile.minutes && profile.minutes !== current.minutes)
-        current = await clockConfig(profile.minutes);
+    const preferred = current.scheduledRefresh ? profile.scheduledMinutes : profile.minutes;
+    if (!current.hourlyOnly && preferred && preferred !== current.minutes &&
+        (!current.scheduledRefresh || REFRESH_SCHEDULES.has(preferred)))
+        current = await clockConfig(preferred);
     if (!current.supportsStorage) {
         status("#clock-status", "此版本可校时。自动观测和屏上保存需要更新 2.9 寸固件。");
         return;
@@ -1044,8 +1055,8 @@ $("#apply-refresh").addEventListener("click", () => runClock("#apply-refresh", a
     await clockStatus();
     const config = await clockConfig(minutes);
     if (config.minutes !== minutes) throw new Error("读回间隔与所选值不一致。");
-    saveProfile({minutes});
-    status("#clock-status", "已保存并读回全刷间隔。");
+    saveProfile(config.scheduledRefresh ? {scheduledMinutes: minutes} : {minutes});
+    status("#clock-status", config.scheduledRefresh ? `设备已采用「${REFRESH_SCHEDULES.get(minutes)}」。` : "已保存并读回全刷间隔。");
 }));
 
 setInterval(() => {
