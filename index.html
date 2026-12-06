@@ -28,10 +28,11 @@
         <h2>我的屏幕 <span id="target-count">0 台</span></h2>
         <div class="actions">
           <input id="filter-targets" type="search" aria-label="按编号查找已保存屏幕" placeholder="按编号查找" hidden>
-          <button id="scan-target" class="primary" disabled>搜索附近屏幕</button>
+          <button id="scan-target" class="primary" aria-describedby="low-power-help" disabled>搜索附近屏幕</button>
         </div>
       </div>
       <p id="message" role="status">连接 4.2 寸后即可搜索。</p>
+      <p id="low-power-help" class="clock-help">搭配 R7 转发屏使用低功耗纯时钟固件时，搜索或校时的首次应答可能要等约 44 秒。搜索约 65 秒后结束。</p>
       <div id="target-fleet" class="screen-list" aria-label="已保存的 2.9 寸屏幕" hidden></div>
       <p id="target-empty" hidden>没有匹配的已保存屏幕。</p>
       <template id="target-card">
