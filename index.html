@@ -6,7 +6,7 @@
   <title>Stellar-L 无线控制台</title>
   <link rel="stylesheet" href="style.css?v=27">
   <script src="bridge-link.js?v=22" defer></script>
-  <script src="app.js?v=28" defer></script>
+  <script src="app.js?v=29" defer></script>
 </head>
 <body>
   <main>
@@ -32,7 +32,7 @@
         </div>
       </div>
       <p id="message" role="status">连接 4.2 寸后即可搜索。</p>
-      <p id="low-power-help" class="clock-help">搭配 R7 转发屏使用低功耗纯时钟固件时，搜索或校时的首次应答可能要等约 44 秒。搜索约 65 秒后结束。</p>
+      <p id="low-power-help" class="clock-help">搭配 R7 转发屏使用低功耗纯时钟固件时，首次应答可能要等约 44 秒。搜索约 65 秒后结束。该固件仅支持纯时钟画面。</p>
       <div id="target-fleet" class="screen-list" aria-label="已保存的 2.9 寸屏幕" hidden></div>
       <p id="target-empty" hidden>没有匹配的已保存屏幕。</p>
       <template id="target-card">
@@ -60,6 +60,7 @@
         <button data-op="2" data-page="1" disabled>月历</button>
         <button data-op="2" data-page="2" disabled>图片日历</button>
       </div>
+      <p id="page-status" role="status"></p>
       <p id="target-help">先连接转发屏，再搜索并选用 2.9 寸屏。</p>
     </section>
     <section>

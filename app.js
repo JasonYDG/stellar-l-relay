@@ -3,6 +3,7 @@
 const RELEASE_LINK = Uint8Array.of(0xf3, 0x42, 1);
 const EPOCH = Date.UTC(2000, 0, 1);
 const PAGES = ["时钟月历", "月历", "图片日历", "自定义图片", "自定义页面", "自定义页面", "自定义图片日历", "纯时钟", "", "API 数据"];
+const SET_PAGE = 2, PURE_CLOCK_PAGE = 7;
 const IMAGE_START = 5, IMAGE_DATA = 6, IMAGE_END = 7, IMAGE_ABORT = 8;
 const CLOCK_CONFIG = 9, RATE_FLAG = 65536, RATE_NOMINAL = 31250, RATE_LIMIT = 1024;
 const SCREEN_HEALTH = 1000;
@@ -73,6 +74,7 @@ let activeTarget = 0;
 let uploading = false;
 let clockBusy = false;
 let clockInfo, observation;
+let queuedPage, clockOnly = false;
 let observationMinutes = DEFAULT_OBSERVE_MINUTES;
 let retryObservationAt = 0;
 let preparedImage;
@@ -161,9 +163,10 @@ function buttons() {
     $("#refresh-power-help").hidden = !clockInfo?.scheduledRefresh;
     $("#apply-refresh").disabled = !ready || !selected || bridgeRevision < 5 || !!clockInfo?.hourlyOnly;
     $("#refresh-interval").disabled = $("#apply-refresh").disabled;
-    const imageReady = selected && bridgeRevision >= 3;
+    const pageReady = selected && (ready || (clockBusy && relayReady && !bridgeBusy && !uploading));
     document.querySelectorAll("[data-op]").forEach(button => {
-        button.disabled = !ready || !selected || (button.hasAttribute("data-r3") && !imageReady);
+        button.hidden = clockOnly && Number(button.dataset.page) !== PURE_CLOCK_PAGE;
+        button.disabled = !pageReady || button.hidden || (button.hasAttribute("data-r3") && bridgeRevision < 3);
     });
     const r2 = bridgeRevision === 2;
     $("#target-help").hidden = selected && !r2 && !storageUnavailable;
@@ -171,6 +174,8 @@ function buttons() {
         r2 ? "这台 4.2 寸转发屏是 R2。纯时钟需要 R3 或更新的转发固件。" :
         bridgeRevision >= 6 ? "搜索会保存有编号的设备。点卡片上的「选用此屏」开始控制。" :
         relayReady ? "旧版转发只返回一条无编号回执。控制前请只给目标旧屏上电。" : "连接 4.2 寸转发屏后，可搜索或选用已保存的屏幕。";
+    const imageReady = selected && bridgeRevision >= 3 && !clockOnly;
+    $("#image-section").hidden = clockOnly;
     $("#image-help").hidden = imageReady;
     $("#image-help").textContent = r2 ? "这台 4.2 寸转发屏是 R2。传图需要 R3 或更新的转发固件。" :
         "连接 R3 或更新的转发屏并选用 2.9 寸屏后即可上传。";
@@ -281,7 +286,10 @@ function clearClockDetails() {
     $("#observe-minutes").value = String(observationMinutes);
     $("#manual-rate").value = "";
     clockInfo = observation = undefined;
+    queuedPage = undefined;
+    clockOnly = false;
     retryObservationAt = 0;
+    status("#page-status", "");
     status("#clock-status", "选用目标屏后即可校准。观测越久，估算越精确。");
 }
 
@@ -302,8 +310,7 @@ function finishCommand(message, error = false) {
     }
     pending = null;
     try {
-        if (message) show(message, error, imageCommand(job?.op) ? "#upload-status" :
-            job?.statusOnly || job?.op === CLOCK_CONFIG ? "#clock-status" : "#message", job?.target);
+        if (message) show(message, error, job?.output, job?.target);
         buttons();
     } finally {
         job?.resolve(!error);
@@ -317,7 +324,7 @@ function replyTimedOut() {
         finishSearch(true);
         return;
     }
-    const canConfirm = !job.writing && !job.statusOnly && targetState === "selected" && (job.op === 1 || job.op === 2);
+    const canConfirm = !job.writing && !job.statusOnly && targetState === "selected" && (job.op === 1 || job.op === SET_PAGE);
     complete(job.confirm ? "读回目标状态超时，仍无法确认操作结果。" :
         job.op === 0 && !job.statusOnly ? "搜索超时，未收到 2.9 寸回执。" :
         "未收到 2.9 寸的完成回执，结果待确认。", true);
@@ -325,7 +332,7 @@ function replyTimedOut() {
 }
 
 function confirmStatus(job, page, seconds) {
-    if (job.op === 2) {
+    if (job.op === SET_PAGE) {
         const matches = page === job.argument;
         complete("已读回目标状态 · 当前页面是「" + $("#page").textContent + "」。", !matches);
     } else {
@@ -382,7 +389,7 @@ function notified(event) {
     const id = raw.byteLength === 20 ? raw.getUint32(14, true) : 0;
     if (raw.byteLength === 20 && pending.op !== DISCOVER && id !== pending.target) return;
     if (bytes[2] & 0x40 && bytes[13] === 0x42) {
-        if (bytes[11] === 0 && !pending.statusOnly && pending.op < IMAGE_START) show(pending.op === 0 ? "4.2 寸正在搜索，等待目标屏回执。" : "OM6626 已接收，等待 2.9 寸屏回执。");
+        if (bytes[11] === 0 && !pending.statusOnly && pending.op < IMAGE_START) show(pending.op === 0 ? "4.2 寸正在搜索，等待目标屏回执。" : "4.2 寸已接收，等待 2.9 寸屏回执。", false, pending.output);
         else if (bytes[11] === 4) complete("4.2 寸正在刷新或转发。等它空闲后再试。", true);
         else if (bytes[11] === 5) replyTimedOut();
         else if (bytes[11] === 6 && pending.op === DISCOVER) finishSearch();
@@ -438,8 +445,14 @@ function notified(event) {
         complete("已收到一条无编号应答。确认只有目标旧屏上电后，可选用此屏。");
     } else if (bytes[11] === 1 && pending.op === IMAGE_END) {
         complete(bytes[12] & 0x80 ? "图片已暂存，设备整点显示。" : "2.9 寸已确认图片刷新完成。");
-    } else if (bytes[11] === 1 && pending.op === 2 && page !== pending.argument) {
-        complete("切页已排队，设备整点切换。");
+    } else if (pending.op === SET_PAGE && clockInfo?.scheduledRefresh && page === PURE_CLOCK_PAGE &&
+               ((bytes[11] === 1 && pending.argument === 0) || (bytes[11] === 3 && [1, 2].includes(pending.argument)))) {
+        // The clock-only build acknowledges page 0 as page 7 and rejects the other calendar pages.
+        clockOnly = true;
+        complete("当前为低功耗纯时钟固件，仅支持纯时钟。切换到其他画面需要完整版固件。", true);
+    } else if (bytes[11] === 1 && pending.op === SET_PAGE && page !== pending.argument) {
+        if (clockInfo?.scheduledRefresh) complete(`设备仍显示「${PAGES[page] || "其它页面"}」，切页未确认。`, true);
+        else complete("切页已排队，设备整点切换。");
     } else if (bytes[11] === 1) complete("2.9 寸屏已确认 · " + (PAGES[page] || "其它页面"));
     else if (bytes[11] === 2) complete("2.9 寸已收到命令，面板刷新超时。", true);
     else complete("2.9 寸拒绝命令，状态 " + bytes[11] + "。", true);
@@ -618,12 +631,14 @@ function send(op, argument, message, {token, pixels, confirm, statusOnly, onRepl
     const wireOp = op | (fleet ? FLEET : addressed ? ADDRESSED : 0);
     if (typeof argument === "function") argument = argument();
     const packet = requestPacket(wireOp, token, argument, pixels, target);
+    const output = op === SET_PAGE || confirm?.op === SET_PAGE ? "#page-status" : imageCommand(op) ? "#upload-status" :
+        statusOnly || op === CLOCK_CONFIG ? "#clock-status" : "#message";
     return new Promise(resolve => {
         const timer = setTimeout(replyTimedOut, op === IMAGE_DATA ? 7000 : fleet && op === DISCOVER ? 74000 : 60000);
         const job = pending = {op, wireOp, token, timer, resolve, argument, target, length: packet.length,
-            sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply, writing: true};
+            sentAt: Date.now(), sentMono: performance.now(), confirm, statusOnly, onReply, output, writing: true};
         buttons();
-        if (message) show(message, false, imageCommand(op) ? "#upload-status" : "#message", target);
+        if (message) show(message, false, output, target);
         const control = characteristic;
         const recoverWrite = () => {
             if (pending !== job) return;
@@ -710,8 +725,19 @@ $("#use-target").addEventListener("click", () => {
 });
 document.querySelectorAll("[data-op]").forEach(button => button.addEventListener("click", () => {
     if (button.disabled || targetState !== "selected") return;
-    send(2, Number(button.dataset.page), "发送 · " + button.textContent);
+    const page = Number(button.dataset.page);
+    if (!clockBusy) return changePage(page);
+    queuedPage = page;
+    status("#page-status", `正在校时，通信结束后发送「${PAGES[page]}」。`);
 }));
+
+function changePage(page) {
+    if (clockOnly) {
+        status("#page-status", "当前已显示纯时钟。切换到其他画面需要完整版固件。");
+        return;
+    }
+    return send(SET_PAGE, page, `正在切换到「${PAGES[page]}」，等待 2.9 寸屏回执…`);
+}
 
 function localSeconds(stamp) {
     return (stamp - EPOCH) / 1000 - new Date(stamp).getTimezoneOffset() * 60;
@@ -842,6 +868,9 @@ async function runClock(button, work) {
     } finally {
         clockBusy = false;
         buttons();
+        const page = queuedPage;
+        queuedPage = undefined;
+        if (page !== undefined && targetState === "selected") changePage(page);
     }
 }
 
