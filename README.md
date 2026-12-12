@@ -1,6 +1,6 @@
 # Stellar-L 无线控制台
 
-[打开控制台](https://jasonydg.github.io/stellar-l-relay/)
+[打开控制台](https://jasonydg.github.io/elink29-control/)
 
 通过网页蓝牙连接 4.2 寸 OM6626 转发屏，再用 2.4 GHz 控制 2.9 寸 Stellar-L。支持校时、纯时钟、月历、图片日历，以及全屏传图。
 
